@@ -1,11 +1,11 @@
 id = "localdev.relay-completion"
 name = "OpenIDEA CodeRelay"
-version = "0.1.6"
+version = "0.1.7"
 description = "Inline code suggestions (ghost text) and quick fixes for diagnostics or selected code from Ollama or any OpenAI-compatible endpoint, with a settings page, status bar, chat fallback, model switching from the AI status menu and actionable errors."
 authors = ["OpenIDEA CodeRelay contributors", "depishev (upstream)"]
 license = "Apache-2.0"
 icon = "icon.svg"
-change-notes = "0.1.6 — automatic completion timeouts stay in the status bar; manual connection tests still report failures."
+change-notes = "0.1.7 — CodeRelay uses a new publisher signing key. When updating from an earlier signed version, confirm the signer change in OpenIDEA."
 categories = ["ai"]
 engines.openidea = "^1.18"
 wasm = "dist/plugin.wasm"
