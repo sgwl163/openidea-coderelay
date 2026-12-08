@@ -32,6 +32,7 @@ mod postprocess;
 mod problems;
 mod prompt;
 mod quickfix;
+mod related;
 mod sidebar;
 mod sidebar_actions;
 
@@ -108,6 +109,9 @@ pub struct AiCompletion {
     sidebar: sidebar::SidebarState,
     sidebar_actions: sidebar_actions::ActionState,
     problems: problems::ProblemCache,
+    related: related::RelatedCache,
+    related_events: bool,
+    recent_sources: Option<RecentSources>,
     cfg: Option<Rc<Config>>,
     last_error: Option<String>,
     last_error_kind: Option<FailureKind>,
@@ -128,6 +132,32 @@ pub struct AiCompletion {
     chat_route_until: Option<Instant>,
 }
 
+struct RecentSources {
+    project_root: String,
+    names: Vec<String>,
+}
+
+impl RecentSources {
+    fn from_prompt(prompt: &Prompt) -> Option<Self> {
+        let project_root = host::project_of(prompt.path)?.root().ok()?;
+        let names = std::iter::once(prompt.path)
+            .chain(
+                prompt
+                    .related_snippets
+                    .iter()
+                    .map(|snippet| snippet.path.as_str()),
+            )
+            .filter_map(|path| path.rsplit(['/', '\\']).next())
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+            .map(str::to_owned)
+            .collect();
+        Some(Self {
+            project_root,
+            names,
+        })
+    }
+}
+
 fn fetch(cfg: &Config, request: backend::Request) -> Result<HttpResponse, Error> {
     let mut http =
         HttpRequest::post(&request.url, request.body).header("Content-Type", "application/json");
@@ -146,6 +176,7 @@ fn send(
     prefer_chat: bool,
     build: impl Fn(RequestKind) -> Result<backend::Request, Failure>,
     begin_progress: impl FnOnce() -> Option<host::Task>,
+    mut dispatch: impl FnMut(backend::Request) -> Result<HttpResponse, Error>,
 ) -> Result<(RequestKind, Result<HttpResponse, Error>), Failure> {
     let auto_custom = cfg.api == config::Api::Auto && cfg.backend == config::Backend::Custom;
     let kind = if auto_custom && prefer_chat {
@@ -157,7 +188,7 @@ fn send(
     // Keep one status-bar task alive across both routes.
     let _progress = begin_progress();
     let mut kind = request.kind;
-    let mut result = fetch(cfg, request);
+    let mut result = dispatch(request);
 
     if auto_custom && matches!(&result, Ok(response) if matches!(response.status, 404 | 405)) {
         let alternative = match kind {
@@ -166,7 +197,7 @@ fn send(
         };
         let fallback = build(alternative)?;
         kind = fallback.kind;
-        result = fetch(cfg, fallback);
+        result = dispatch(fallback);
     }
     Ok((kind, result))
 }
@@ -187,6 +218,7 @@ fn context_key(cfg: &Config, prompt: &Prompt) -> u64 {
     prompt.indent.hash(&mut hash);
     prompt.path.hash(&mut hash);
     prompt.language.hash(&mut hash);
+    prompt.related_snippets.hash(&mut hash);
     hash.finish()
 }
 
@@ -196,6 +228,7 @@ impl AiCompletion {
     }
 
     fn invalidate(&mut self) {
+        self.recent_sources = None;
         self.cfg = None;
         self.last_error = None;
         self.last_error_kind = None;
@@ -249,18 +282,19 @@ impl AiCompletion {
         &mut self,
         cfg: &Config,
         prompt: &Prompt,
-        show_progress: bool,
+        inline: bool,
     ) -> Result<CompletionResponse, Failure> {
         self.check_rate_limit(cfg)?;
         let prefer_chat = self
             .chat_route_until
             .is_some_and(|until| Instant::now() < until);
-        let (kind, result) = send(
+        let mut received_response = false;
+        let sent = send(
             cfg,
             prefer_chat,
             |kind| backend::request_kind(cfg, prompt, kind),
             || {
-                show_progress.then(|| {
+                inline.then(|| {
                     self.render_status(cfg, true);
                     let model = &cfg.model;
                     let title = tr_format!(
@@ -270,7 +304,18 @@ impl AiCompletion {
                     host::begin_task(&title, false)
                 })
             },
-        )?;
+            |request| {
+                let result = fetch(cfg, request);
+                received_response |= result.is_ok();
+                result
+            },
+        );
+        // A response (including HTTP errors) confirms dispatch. Host errors can occur
+        // before any bytes leave the IDE, e.g. when network permission is denied.
+        if inline && received_response {
+            self.recent_sources = RecentSources::from_prompt(prompt);
+        }
+        let (kind, result) = sent?;
         let unsupported = matches!(&result, Ok(r) if matches!(r.status, 404 | 405));
         let outcome = match result {
             Ok(response) if response.status == 200 => {
@@ -517,9 +562,22 @@ impl AiCompletion {
         }
     }
 
-    fn test_connection(&mut self, cfg: &Config) -> Result<String, Error> {
+    fn test_connection(&mut self, cfg: &Config, notify: bool) -> Result<String, Error> {
         let prompt = backend::test_prompt();
+        let cooling_down = self.rate_limit_remaining(cfg).is_some();
         let result = self.send(cfg, &prompt, false);
+        match &result {
+            Ok(CompletionResponse::Text(_)) => {
+                self.last_error = None;
+                self.last_error_kind = None;
+                self.retry_after = None;
+            }
+            Ok(CompletionResponse::Failed(failure)) | Err(failure) if !cooling_down => {
+                self.last_error = Some(failure.hint(cfg));
+                self.last_error_kind = Some(failure.kind);
+            }
+            _ => {}
+        }
         let (message, level) = match result {
             Ok(CompletionResponse::Text(Some(raw))) => {
                 let message = match postprocess::clean(&raw, &prompt, cfg.max_lines) {
@@ -553,7 +611,7 @@ impl AiCompletion {
         };
         self.last_test = Some(message.clone());
         self.refresh_status_with(cfg);
-        if let Some(level) = level {
+        if notify && let Some(level) = level {
             self.notify_output(level, &message);
         }
         Ok(message)
@@ -735,6 +793,7 @@ impl AiCompletion {
             prefer_chat,
             |kind| backend::instruction_request(cfg, system, user, kind),
             || Some(host::begin_task(progress_title, false)),
+            |request| fetch(cfg, request),
         )
         .map_err(report)?;
         let response = response.map_err(|error| {
@@ -827,7 +886,7 @@ impl Providers for AiCompletion {
         if self.retry_after.is_some_and(|at| Instant::now() < at) {
             return None;
         }
-        let Some(prompt) = prompt::build(doc, at, &cfg) else {
+        let Some(mut prompt) = prompt::build(doc, at, &cfg) else {
             if !self.logged_skip {
                 self.logged_skip = true;
                 host::log(
@@ -841,6 +900,7 @@ impl Providers for AiCompletion {
             self.record_completion(CompletionOutcome::Skipped, &cfg);
             return None;
         };
+        prompt.related_snippets = self.related.snippets(doc, at, &cfg);
         let key = context_key(&cfg, &prompt);
         if let Some((cached_key, cached)) = &self.cached
             && *cached_key == key
@@ -908,8 +968,8 @@ impl Providers for AiCompletion {
 impl Plugin for AiCompletion {
     fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
         let _ = host::subscribe(EventKind::SettingsChanged);
-        let _ = host::subscribe(EventKind::EditorFocused);
-        self.problems.subscribe(ctx);
+        let focused = host::subscribe(EventKind::EditorFocused).is_ok();
+        self.related_events = self.problems.subscribe(ctx) && focused;
         let cfg = self.config();
         host::log(
             LogLevel::Info,
@@ -927,6 +987,13 @@ impl Plugin for AiCompletion {
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         self.problems.handle_events(events, ctx);
+        if self.recent_sources.as_ref().is_some_and(|recent| {
+            events.iter().any(
+                |event| matches!(event, Event::ProjectClosed(root) if root == &recent.project_root),
+            )
+        }) {
+            self.recent_sources = None;
+        }
         if events
             .iter()
             .any(|event| matches!(event, Event::EditorFocused(_)))
@@ -938,18 +1005,61 @@ impl Plugin for AiCompletion {
             .iter()
             .any(|event| matches!(event, Event::Other { kind, .. } if kind == "settings-changed"));
         if settings_changed {
+            self.related = related::RelatedCache::default();
             self.invalidate();
             self.refresh_status();
+        }
+        let cfg = self.config();
+        self.related
+            .handle_events(events, ctx, &cfg, self.related_events);
+        if cfg.enabled
+            && self.last_error_kind.is_some()
+            && events.iter().any(|event| matches!(event, Event::Scheduled))
+            && self.rate_limit_remaining(&cfg).is_none()
+            && self.retry_after.is_none_or(|at| Instant::now() >= at)
+        {
+            let _ = self.test_connection(&cfg, false);
         }
     }
 
     fn run_command(
         &mut self,
         id: &str,
-        _ctx: &Invocation,
+        ctx: &Invocation,
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
+            "recent-sources" | "clear-recent-sources" => {
+                let root = ctx.project().and_then(|project| project.root().ok());
+                let recent = self
+                    .recent_sources
+                    .as_ref()
+                    .filter(|recent| Some(&recent.project_root) == root.as_ref());
+                let message = match recent {
+                    Some(_) if id == "clear-recent-sources" => {
+                        self.recent_sources = None;
+                        tr(
+                            "Recent source filenames cleared.",
+                            "已清除最近的来源文件名。",
+                        )
+                        .into()
+                    }
+                    Some(recent) if !recent.names.is_empty() => format!(
+                        "{}\n{}",
+                        tr(
+                            "Files used in the last confirmed inline request",
+                            "最近一次已确认的行内补全请求使用的文件"
+                        ),
+                        recent.names.join("\n")
+                    ),
+                    _ => tr(
+                        "No recent source filenames for this project.",
+                        "当前项目暂无最近的来源文件名。",
+                    )
+                    .into(),
+                };
+                Ok(Some(message))
+            }
             "bind-key" => {
                 let cfg = Config::load();
                 let endpoint = backend::custom_key_endpoint(&cfg)
@@ -985,6 +1095,8 @@ impl Plugin for AiCompletion {
                     tr("OpenIDEA CodeRelay is off.", "OpenIDEA CodeRelay 已停用。")
                 };
                 host::log(LogLevel::Info, &format!("OpenIDEA CodeRelay: {message}"));
+                self.related = related::RelatedCache::default();
+                self.recent_sources = None;
                 self.cfg = Some(Rc::new(next));
                 self.last_error = None;
                 self.last_error_kind = None;
@@ -999,7 +1111,7 @@ impl Plugin for AiCompletion {
                 let cfg = self.config();
                 self.retry_after = None;
                 self.cached = None;
-                self.test_connection(&cfg).map(Some)
+                self.test_connection(&cfg, true).map(Some)
             }
             "select-model" => {
                 let cfg = self.config();
@@ -1087,6 +1199,139 @@ mod tests {
         host.set_setting("timeoutMs", "4000");
         host.set_setting("skipGlobs", "[]");
         host
+    }
+
+    #[test]
+    fn typescript_object_continues_on_an_indented_line_without_a_comment() {
+        let host = host(&["events", "net:localhost"]);
+        host.set_setting("api", "\"chat\"");
+        host.set_setting("trigger", "\"smart\"");
+        host.on_fetch(|req| {
+            let body: serde_json::Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+            let context = body["messages"][1]["content"].as_str().unwrap();
+            assert!(context.contains("sibling entry"));
+            assert!(context.contains("    <CURSOR>\r\n};"));
+            Ok(HttpResponse { status: 200, headers: vec![], body: serde_json::json!({"choices":[{"message":{"content":"\n    japanese: \"ja\",\n};"}}]}).to_string().into_bytes() })
+        });
+        let doc = Document {
+            path: "/p/languages.ts".into(),
+            language: "typescript".into(),
+            version: 2,
+            text: "const aliases = {\r\n    english: \"en\",\r\n    \r\n};".into(),
+        };
+        let suggestion = AiCompletion::default()
+            .inline_completion(&doc, Position::new(2, 4))
+            .unwrap();
+        assert_eq!(suggestion.insert_text, "japanese: \"ja\",");
+    }
+
+    #[test]
+    fn related_tab_edit_close_and_opt_out_change_the_next_inline_request() {
+        for api in ["chat", "completions"] {
+            let host = host(&["events", "net:localhost", "project.read"]);
+            host.set_project_root(Some("/p"));
+            let sources = |plugin: &mut AiCompletion| {
+                plugin
+                    .run_command("recent-sources", &host.invocation(), None)
+                    .unwrap()
+                    .unwrap()
+            };
+            host.set_setting("api", &serde_json::json!(api).to_string());
+            host.on_fetch(|_| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"choices":[{"text":"", "message":{"content":""}}]}"#.to_vec(),
+                })
+            });
+            let page = Document {
+                path: "/p/Page.tsx".into(),
+                language: "typescriptreact".into(),
+                version: 1,
+                text: "import { getUser } from './api';\ngetUser(".into(),
+            };
+            let mut api_doc = Document {
+                path: "/p/api.ts".into(),
+                language: "typescript".into(),
+                version: 1,
+                text: "export function getUser(oldId: number) {}".into(),
+            };
+            let css = Document {
+                path: "/p/style.css".into(),
+                language: "css".into(),
+                version: 1,
+                text: ".unrelated_sidebar { color: red; }".into(),
+            };
+            let mut plugin = AiCompletion::default();
+            let cfg = plugin.config();
+            let complete = |plugin: &mut AiCompletion| {
+                assert!(
+                    plugin
+                        .inline_completion(&page, Position::new(1, 8))
+                        .is_none()
+                );
+                let requests = host.requests();
+                String::from_utf8(requests.last().unwrap().body.clone().unwrap()).unwrap()
+            };
+            plugin.related.set_open_documents(
+                "/p",
+                &[page.clone(), api_doc.clone(), css.clone()],
+                &cfg,
+            );
+            let empty = sources(&mut plugin);
+            let initial = complete(&mut plugin);
+            assert_eq!(
+                sources(&mut plugin).lines().skip(1).collect::<Vec<_>>(),
+                ["Page.tsx", "api.ts"]
+            );
+            host.set_project_root(Some("/other"));
+            assert_eq!(sources(&mut plugin), empty);
+            plugin
+                .run_command("clear-recent-sources", &host.invocation(), None)
+                .unwrap();
+            host.set_project_root(Some("/p"));
+            assert!(sources(&mut plugin).ends_with("api.ts"));
+            plugin
+                .run_command("clear-recent-sources", &host.invocation(), None)
+                .unwrap();
+            assert!(initial.contains("oldId"));
+            assert!(!initial.contains("unrelated_sidebar"));
+            complete(&mut plugin);
+            assert_eq!(host.requests().len(), 1);
+            assert_eq!(sources(&mut plugin), empty);
+            api_doc.version += 1;
+            api_doc.text = api_doc.text.replace("oldId", "userName");
+            plugin.related.set_open_documents(
+                "/p",
+                &[page.clone(), api_doc.clone(), css.clone()],
+                &cfg,
+            );
+            let edited = complete(&mut plugin);
+            assert!(edited.contains("userName") && !edited.contains("oldId"));
+            plugin
+                .related
+                .set_open_documents("/p", &[page.clone(), css.clone()], &cfg);
+            let local_only = complete(&mut plugin);
+            assert!(!local_only.contains("userName"));
+            plugin
+                .related
+                .set_open_documents("/p", &[page.clone(), api_doc, css], &cfg);
+            host.set_setting("relatedTabs", "false");
+            plugin.handle_events(
+                &[Event::Other {
+                    kind: "settings-changed".into(),
+                    data: "{}".into(),
+                }],
+                &host.invocation(),
+            );
+            assert_eq!(sources(&mut plugin), empty);
+            assert_eq!(complete(&mut plugin), local_only);
+            assert_eq!(
+                sources(&mut plugin).lines().skip(1).collect::<Vec<_>>(),
+                ["Page.tsx"]
+            );
+            assert_eq!(host.requests().len(), 4);
+        }
     }
 
     #[test]
@@ -1410,6 +1655,43 @@ mod tests {
         assert!(text.contains("qwen2.5-coder:1.5b"));
         assert!(text.contains("API: auto"));
         assert!(text.contains("Languages: all"));
+    }
+
+    #[test]
+    fn recent_sources_require_a_confirmed_inline_request() {
+        let denied = host(&["project.read"]);
+        denied.set_project_root(Some("/p"));
+        let mut plugin = AiCompletion::default();
+        let document = doc("let private_value = ");
+        let at = Position::new(0, 20);
+        assert!(plugin.inline_completion(&document, at).is_none());
+        assert!(denied.requests().is_empty());
+        assert!(plugin.recent_sources.is_none());
+        drop(denied);
+
+        let host = host(&["net:localhost", "project.read"]);
+        host.set_project_root(Some("/p"));
+        host.set_locale("zh-CN");
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: b"private response".to_vec(),
+            })
+        });
+        let mut plugin = AiCompletion::default();
+        let _ = plugin.run_command("test", &host.invocation(), None);
+        assert_eq!(host.requests().len(), 1);
+        assert!(plugin.recent_sources.is_none());
+        assert!(plugin.inline_completion(&document, at).is_none());
+        assert_eq!(host.requests().len(), 2);
+        let text = plugin
+            .run_command("recent-sources", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, "最近一次已确认的行内补全请求使用的文件\na.rs");
+        plugin.handle_events(&[Event::ProjectClosed("/p".into())], &host.invocation());
+        assert!(plugin.recent_sources.is_none());
     }
 
     #[test]
@@ -1857,6 +2139,8 @@ mod tests {
             .unwrap();
         let status = host.status_items();
         let tooltip = status[STATUS_ID].tooltip.as_deref().unwrap();
+        assert!(!status[STATUS_ID].text.contains("timed out"));
+        assert!(plugin.last_error.is_none());
         assert!(tooltip.contains("Last test: Connected"));
         assert!(tooltip.contains("Last inline completion: Timed out"));
         host.set_locale("zh-CN");
@@ -1865,6 +2149,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(status.contains("最近行内补全：请求超时"));
+    }
+
+    #[test]
+    fn scheduled_recovery_waits_for_rate_limit_then_stops_after_empty_success() {
+        let host = host(&["events", "net:localhost"]);
+        let mut plugin = AiCompletion::default();
+        let tick = |plugin: &mut AiCompletion| {
+            plugin.handle_events(&[Event::Scheduled], &host.invocation())
+        };
+        tick(&mut plugin);
+        assert!(host.requests().is_empty());
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 429,
+                headers: vec![("Retry-After".into(), "120".into())],
+                body: vec![],
+            })
+        });
+        plugin.inline_completion(&doc("let x = "), Position::new(0, 8));
+        tick(&mut plugin);
+        assert_eq!(host.requests().len(), 1);
+        assert!(host.status_items()[STATUS_ID].text.contains("rate limited"));
+        plugin.rate_limit_until.as_mut().unwrap().1 = Instant::now();
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"choices":[{"text":""}]}"#.to_vec(),
+            })
+        });
+        tick(&mut plugin);
+        tick(&mut plugin);
+        assert_eq!(host.requests().len(), 2);
+        assert!(!host.status_items()[STATUS_ID].text.contains("rate limited"));
+        assert!(plugin.last_error_kind.is_none());
+        assert!(host.notifications_with_actions().is_empty());
     }
 
     #[test]

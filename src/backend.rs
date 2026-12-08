@@ -54,9 +54,28 @@ pub fn request_kind(
         }
         RequestKind::Chat => {
             let system = "You are an inline code completion engine. Output only the missing code to insert at <CURSOR>, including a complete multiline block when appropriate. If a comment describes code to write, implement it on the following line. If the cursor is already on a blank line, begin the code there. Preserve indentation and internal blank lines. Do not repeat text on either side of <CURSOR>. Do not use markdown fences or explanations. If nothing is needed, return an empty string.";
+            let blank_line_hint = if prompt
+                .document_prefix
+                .rsplit('\n')
+                .next()
+                .is_some_and(|line| line.trim().is_empty())
+                && prompt
+                    .document_suffix
+                    .split('\n')
+                    .next()
+                    .is_some_and(|line| line.trim().is_empty())
+            {
+                "The caret is on a fresh line. Continue the surrounding code pattern with the next likely statement or sibling entry, even without a comment. Match adjacent entries and leave existing closing delimiters in place.\n"
+            } else {
+                ""
+            };
             let user = format!(
-                "File: {}\nLanguage: {}\n\n<code>\n{}<CURSOR>{}\n</code>",
-                prompt.path, prompt.language, prompt.document_prefix, prompt.document_suffix
+                "{}File: {}\nLanguage: {}\n\n{blank_line_hint}<code>\n{}<CURSOR>{}\n</code>",
+                prompt.related_context(),
+                prompt.path,
+                prompt.language,
+                prompt.document_prefix,
+                prompt.document_suffix
             );
             json!({"messages": [
                 {"role": "system", "content": system},
@@ -267,6 +286,7 @@ pub fn complete_response_text(body: &str, kind: RequestKind) -> Result<String, F
 /// A request used by the “Test connection” command: a tiny function body.
 pub fn test_prompt() -> Prompt<'static> {
     Prompt {
+        related_snippets: Vec::new(),
         document_prefix: "fn add(a: i32, b: i32) -> i32 {\n    ",
         document_suffix: "\n}\n",
         path: "a.rs",
@@ -332,6 +352,67 @@ mod tests {
     }
 
     #[test]
+    fn related_snippets_precede_the_active_file_in_each_request_format() {
+        use crate::prompt::RelatedSnippet;
+
+        let _host = MockHost::install();
+        let config = cfg();
+        let mut prompt = test_prompt();
+        prompt.document_prefix = "let x = ";
+        prompt.document_suffix = ";\n";
+        for with_context in [false, true] {
+            let context = if with_context {
+                prompt.related_snippets = vec![
+                    RelatedSnippet {
+                        path: "b.rs".into(),
+                        text: "fn 日本() {}".into(),
+                    },
+                    RelatedSnippet {
+                        path: "c.rs".into(),
+                        text: "// second\n// line".into(),
+                    },
+                ];
+                "Related file: b.rs\nfn 日本() {}\n\nRelated file: c.rs\n// second\n// line\n\n"
+            } else {
+                ""
+            };
+            let request = request_kind(&config, &prompt, RequestKind::Chat).unwrap();
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            assert_eq!(
+                body["messages"][1]["content"],
+                format!(
+                    "{context}File: a.rs\nLanguage: rust\n\n<code>\nlet x = <CURSOR>;\n\n</code>"
+                )
+            );
+
+            let file = if with_context { "File: a.rs\n" } else { "" };
+            for (fim, opening, ending, suffix) in [
+                (Fim::None, "", "", ";\n"),
+                (
+                    Fim::Qwen,
+                    "<|fim_prefix|>",
+                    "<|fim_suffix|>;\n<|fim_middle|>",
+                    "",
+                ),
+                (Fim::CodeLlama, "<PRE>", "<SUF>;\n<MID>", ""),
+            ] {
+                prompt.fim = fim;
+                let request = request_kind(&config, &prompt, RequestKind::Completions).unwrap();
+                let body: Value = serde_json::from_str(&request.body).unwrap();
+                assert_eq!(
+                    body["prompt"],
+                    format!("{opening}{context}{file}let x = {ending}")
+                );
+                assert_eq!(body["suffix"], suffix);
+                assert_eq!(
+                    (prompt.document_prefix, prompt.document_suffix),
+                    ("let x = ", ";\n")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn auto_picks_chat_for_modern_openai_models() {
         let mut c = cfg();
         c.backend = Backend::OpenAi;
@@ -377,6 +458,17 @@ mod tests {
         assert!(failure.hint(&c).contains("https://llm.example.com"));
         host.set_locale("en-US");
         host.set_setting("customKeyDestination", "\"https://llm.example.com/v1\"");
+        c.backend = Backend::OpenAi;
+        assert!(request(&c, &test_prompt()).unwrap().auth.is_none());
+        host.set_locale("zh-CN");
+        let denied = openidea_plugin::HttpResponse {
+            status: 401,
+            headers: vec![],
+            body: vec![],
+        };
+        let hint = Failure::from_response(&denied, &c).hint(&c);
+        assert!(hint.contains("custom") && hint.contains("llm.example.com"));
+        c.backend = Backend::Custom;
         let req = request(&c, &test_prompt()).unwrap();
         assert_eq!(req.auth.unwrap().1, "Bearer {{secret:custom-api-key}}");
         c.endpoint = "https://another.example.com".into();

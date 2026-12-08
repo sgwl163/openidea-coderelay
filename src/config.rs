@@ -142,6 +142,9 @@ pub struct Config {
     pub timeout_ms: u32,
     pub prefix_chars: usize,
     pub suffix_chars: usize,
+    pub related_tabs: bool,
+    pub related_files: u32,
+    pub related_chars: u32,
     pub languages: Vec<String>,
     pub skip_globs: Vec<String>,
 }
@@ -180,6 +183,8 @@ pub const DEFAULT_SKIP_GLOBS: &[&str] = &[
 
 const DEFAULT_MAX_TOKENS: u32 = 192;
 const DEFAULT_MAX_LINES: u32 = 8;
+const DEFAULT_RELATED_FILES: u32 = 2;
+const DEFAULT_RELATED_CHARS: u32 = 2_000;
 
 impl Default for Config {
     fn default() -> Self {
@@ -197,6 +202,9 @@ impl Default for Config {
             timeout_ms: 4_000,
             prefix_chars: 3_000,
             suffix_chars: 1_000,
+            related_tabs: true,
+            related_files: DEFAULT_RELATED_FILES,
+            related_chars: DEFAULT_RELATED_CHARS,
             languages: Vec::new(),
             skip_globs: DEFAULT_SKIP_GLOBS.iter().map(|s| (*s).to_owned()).collect(),
         }
@@ -251,6 +259,9 @@ impl Config {
             timeout_ms: int_setting("timeoutMs", 4_000, 500, 60_000),
             prefix_chars: int_setting("prefixChars", 3_000, 100, 20_000) as usize,
             suffix_chars: int_setting("suffixChars", 1_000, 0, 20_000) as usize,
+            related_tabs: host::setting_bool("relatedTabs").unwrap_or(true),
+            related_files: int_setting("relatedFiles", DEFAULT_RELATED_FILES, 0, 8),
+            related_chars: int_setting("relatedChars", DEFAULT_RELATED_CHARS, 0, 16_000),
             languages: string_list_setting("languages"),
             skip_globs: skip_globs_setting(),
         }
@@ -410,6 +421,27 @@ mod tests {
         assert_eq!((cfg.max_tokens, cfg.max_lines), (64, 2));
         host.set_setting("maxLines", "0");
         assert_eq!(Config::load().max_lines, 0);
+    }
+
+    #[test]
+    fn related_tab_settings_default_and_clamp() {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        for cfg in [Config::default(), Config::load()] {
+            assert!(cfg.related_tabs);
+            assert_eq!((cfg.related_files, cfg.related_chars), (2, 2_000));
+        }
+        host.set_setting("relatedTabs", "false");
+        for (files, chars, expected) in [
+            (3, 512, (3, 512)),
+            (-1, -1, (0, 0)),
+            (99, 100_000, (8, 16_000)),
+        ] {
+            host.set_setting("relatedFiles", &files.to_string());
+            host.set_setting("relatedChars", &chars.to_string());
+            let cfg = Config::load();
+            assert!(!cfg.related_tabs);
+            assert_eq!((cfg.related_files, cfg.related_chars), expected);
+        }
     }
 
     #[test]

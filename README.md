@@ -2,6 +2,12 @@
 
 OpenIDEA 的 AI 行内代码补全插件，支持 Ollama、OpenAI 以及兼容 OpenAI API 的自定义服务。GitHub 仓库名为 `openidea-coderelay`。插件 ID 为 `localdev.relay-completion`。本项目基于[上游 openidea-ai-completion v0.3.0](https://github.com/DuraCHYo/openidea-ai-completion/tree/v0.3.0)独立派生；上游归属信息见 [NOTICE](NOTICE)。
 
+输入代码时，CodeRelay 会在光标后显示灰色补全建议。遇到报错时，可以请求快速修复，在侧栏预览差异后再应用修改。也可以选中一段代码，在侧栏提问，例如“这个条件在哪些情况下会漏掉空数组？”
+
+点击 OpenIDEA 右下角的 **AI** 状态项，就能切换模型、测试连接或暂时停用补全。
+
+![OpenIDEA CodeRelay 的 AI 状态栏菜单，显示测试连接、切换模型和查看状态等操作](docs/screenshots/coderelay-status-menu.png)
+
 ## 功能
 
 - 支持 Ollama、OpenAI 和自定义 OpenAI 兼容端点，可使用 completions 或 chat 接口。
@@ -13,7 +19,9 @@ OpenIDEA 的 AI 行内代码补全插件，支持 Ollama、OpenAI 以及兼容 O
 
 ### 安装插件
 
-如果已有签名的 `.oiplugin` 文件，在 OpenIDEA 中打开 **设置 → 插件 → 从磁盘安装插件**，选择该文件并按提示重启或重新加载插件。安装后确认 **OpenIDEA CodeRelay** 已启用，同时打开编辑器的 **Inline Completion**。
+从 [v0.1.7 发行页](https://github.com/sgwl163/openidea-coderelay/releases/tag/v0.1.7) 下载 `.oiplugin` 安装包。从旧版本升级时，可在发行页核对新签名公钥指纹。
+
+在 OpenIDEA 中打开 **设置 → 插件 → 从磁盘安装插件**，选择该文件并按提示重启或重新加载插件。安装后确认 **OpenIDEA CodeRelay** 已启用，同时打开编辑器的 **Inline Completion**。
 
 如果要从源码运行开发版，需要 Rust、`wasm32-wasip2` 目标、Git Bash（或等价的 Bash 环境）和 OpenIDEA 插件 API 1.18。以下命令从仓库根目录运行：
 
@@ -52,7 +60,11 @@ Ollama 是默认后端，不需要 API 密钥。按以下步骤开始：
 
 默认 `When to suggest` 为 `smart`，会在行尾、空白边界、常见分隔符，以及右侧是空白或闭合标点的位置请求建议。也可以选择 `line-end`（只在行尾）、`before-punctuation`（行尾或闭合标点前）或 `always`（不限位置）。除 `always` 外，光标位于单词中间时不会请求建议。
 
-在 OpenIDEA 0.1.58 IntelliJ Windows 键位中，`Alt+\\` 可手动触发行内补全；如果快捷键不同，请在键位设置中搜索 `Call Inline Completion`。如果没有建议，请依次检查插件和 Inline Completion 是否启用、状态栏中的后端和模型是否正确、服务是否已启动且通过 **测试连接**，以及当前文件是否被语言或文件过滤设置跳过。
+**自动补全的等待时间**由 IDE 控制。在 **设置 → 编辑器 → 常规 → Inline Completion** 中勾选 **Show only when typing pauses for** 可调整等待时间（初始值 500 毫秒）。在本项目锁定的 OpenIDEA v0.1.55 中，未勾选时使用 75 毫秒。连续输入或删除会重新计时，停顿后只针对最后的光标位置请求一次。[查看 v0.1.55 的行内补全设置定义](https://github.com/l0ng-ai/openidea/blob/ba880dac06a921162ae71c0f402c3655096bb1c2/src/features/settings/pages/editor/general.tsx#L877-L909)
+
+**手动补全**可在键位设置中搜索 `Call Inline Completion`。OpenIDEA 0.1.58 的 IntelliJ Windows 默认键位为 `Alt+\`。手动命令立即发起请求，显示建议仍需等待服务响应。对 v0.1.55 编辑器调度代码的模拟时钟测试验证了默认和自定义等待时间，以及等待期间手动触发的行为：手动命令会立即发出，之前已排定的自动请求仍可能随后发出并取消尚未完成的请求。插件 API 1.18 只传入文档和光标位置，两种触发方式共用上述位置规则。
+
+如果没有建议，请检查插件和 Inline Completion 是否启用、状态栏中的后端和模型是否正确、服务是否通过 **测试连接**，以及当前文件是否被语言或文件过滤设置跳过。
 
 ## 右侧 CodeRelay 工具窗口
 
@@ -60,7 +72,9 @@ Ollama 是默认后端，不需要 API 密钥。按以下步骤开始：
 
 - **CodeRelay**：向当前配置的模型提问。
 - **预览**：检查生成的代码修改，确认后再应用。将修改写回编辑器需要可选权限 `editor.write`。
-- **设置**：查看当前配置。面板中调用 IDE 命令的操作需要可选权限 `ide.commands`。
+- **设置**：模型和服务地址下显示当前服务的密钥状态。点击**管理密钥**打开原生插件设置，在底部的**密钥**区填写或替换。Ollama 隐藏密钥管理入口。自定义服务需先填写 HTTPS 地址，保存密钥后按提示授权发送目标。**行内补全设置**可以直接打开 IDE 的打字停顿选项。调用 IDE 命令需要可选权限 `ide.commands`。
+
+在侧栏设置中点击**补全来源**，可以查看当前项目最近一次收到服务响应的行内请求所用的文件名，当前文件排在最前。重复命中缓存时会保留同一条记录。查看来源需要 `project.read` 权限。
 
 ## 快速修复
 
@@ -85,7 +99,13 @@ CodeRelay 在本地列出操作。选择修复后，插件才会把目标代码�
 
 可运行 `cargo test --locked` 检查代码，运行 `bash ./build.sh` 构建 WebAssembly 插件组件。签名打包步骤和发布注意事项见 [PUBLISHING.md](PUBLISHING.md)。请在仓库之外生成并保管自己的签名密钥，不要使用上游发布者身份或提交密钥。
 
-插件会发送当前文件光标附近的文本。默认跳过 `.env`、密钥文件及常见构建目录；不要对不信任的服务启用工作项目补全。建议使用不需要重定向的最终 HTTPS 地址。OpenIDEA 负责处理 HTTP 重定向，插件只能校验初始请求目标。
+行内补全会向配置的服务发送当前文件光标附近的文本。默认启用**相关标签页上下文**（`relatedTabs`）：如果其他已打开的文件符合条件，请求还可能包含其中的代码片段。默认每次最多使用 2 个相关文件（`relatedFiles`，范围 0–8），所有相关片段合计最多 2000 个字符（`relatedChars`，范围 0–16000）。使用远程端点时，这些片段也会发往该端点。默认文件过滤规则跳过 `.env`、密钥文件及常见构建目录。只应向受信任的服务发送项目代码。
+
+列出已打开的标签页需要可选权限 `editor.read`，读取项目文件需要可选权限 `project.read`。缺少权限、没有可用片段或读取失败时，行内补全仍可使用当前文件。要只发送当前文件的上下文，可在插件设置中关闭**相关标签页上下文**，或将任一相关上限设为 0。右侧 CodeRelay 的**设置**标签页显示生效的开关和上限，点击**打开设置**即可修改。
+
+OpenIDEA 目前没有向行内补全提供窗口标识。插件会核对活动文件的路径、版本和文本，并在发现归属冲突时只使用当前文件。如果多个窗口打开同一项目，且活动文件和内容完全相同，插件可能无法区分这些窗口的标签页。需要严格隔离时，可关闭**相关标签页上下文**。
+
+建议使用不需要重定向的最终 HTTPS 地址。OpenIDEA 负责处理 HTTP 重定向，插件只能校验初始请求目标。
 
 ## 许可证
 

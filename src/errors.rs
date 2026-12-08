@@ -113,6 +113,15 @@ impl Failure {
 
     pub fn hint(&self, cfg: &Config) -> String {
         let host = cfg.host();
+        if self.kind == FailureKind::Auth
+            && cfg.backend == Backend::OpenAi
+            && !crate::backend::is_openai(&cfg.endpoint)
+        {
+            return tr_format!(
+                "{host} rejected the request. OpenAI mode sends no API key to this host. Choose custom in CodeRelay settings, apply, then authorize this endpoint for the custom API key in the AI status menu.",
+                "{host} 拒绝了请求。OpenAI 模式不会向该地址发送密钥。请在 CodeRelay 设置中将服务类型改为 custom 并应用，然后在 AI 状态栏菜单中授权向该地址发送自定义中转站密钥。"
+            );
+        }
         if crate::zh() {
             return match self.kind {
                 FailureKind::Denied => format!(

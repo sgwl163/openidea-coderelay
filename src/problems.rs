@@ -20,7 +20,7 @@ struct File {
 }
 
 impl ProblemCache {
-    pub(crate) fn subscribe(&mut self, ctx: &Context) {
+    pub(crate) fn subscribe(&mut self, ctx: &Context) -> bool {
         self.files.clear();
         self.enabled = ctx.has("project.read")
             && ctx.has("editor.read")
@@ -39,6 +39,7 @@ impl ProblemCache {
                 }
             }
         }
+        self.enabled
     }
 
     pub(crate) fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {

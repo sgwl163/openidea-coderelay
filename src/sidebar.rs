@@ -1,7 +1,14 @@
 use openidea_plugin::views::{Body, Button, Field, FieldValue, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, Plugin, host};
 
-use crate::{AiCompletion, backend, config::Backend, tr};
+use crate::{
+    AiCompletion, backend,
+    config::{Backend, Config},
+    tr,
+};
+
+#[path = "sidebar_credentials.rs"]
+mod credentials;
 
 #[derive(Default)]
 pub(crate) struct SidebarState {
@@ -10,6 +17,7 @@ pub(crate) struct SidebarState {
     ask_notice: Option<String>,
     preview_notice: Option<String>,
     settings_notice: Option<String>,
+    show_completion_sources: bool,
 }
 
 fn label(key: &str, title: &str, text: &str) -> Field {
@@ -148,18 +156,28 @@ impl AiCompletion {
         } else {
             tr("Disabled", "已停用")
         };
-        let fields = vec![
-            label("enabled", tr("Inline completion", "行内补全"), enabled),
-            label("backend", tr("Backend", "服务类型"), cfg.backend.label()),
-            label("model", tr("Model", "模型"), &cfg.model),
-            label("endpoint", tr("Endpoint", "服务地址"), &cfg.endpoint),
-            readonly(
-                "diagnostics",
-                tr("Connection and completion", "连接与补全状态"),
-                &self.diagnostic_text(&cfg),
-            ),
-        ];
-        let mut view = View::new(Body::Form(fields))
+        let related_state = if cfg.related_tabs && cfg.related_files > 0 && cfg.related_chars > 0 {
+            tr("Enabled", "已启用")
+        } else {
+            tr("Disabled", "已停用")
+        };
+        let related = tr_format!(
+            "{related_state} · file limit {} · total character limit {}",
+            "{related_state} · 文件数上限 {} · 总字符数上限 {}",
+            cfg.related_files,
+            cfg.related_chars,
+        );
+        let mut view = View::new(credentials::settings_body(&cfg, enabled, &related))
+            .button(button(
+                "inline-settings",
+                "Inline completion settings",
+                "行内补全设置",
+            ))
+            .button(button(
+                "completion-sources",
+                "Completion sources",
+                "补全来源",
+            ))
             .button(button("open-settings", "Open settings", "打开设置").icon("settings"))
             .button(button("select-model", "Switch model", "切换模型"))
             .button(button("test", "Test connection", "测试连接").icon("run"))
@@ -168,7 +186,7 @@ impl AiCompletion {
             } else {
                 button("toggle", "Enable", "启用")
             })
-            .button(button("setup", "Setup help", "配置指南").icon("help"));
+            .button(button("status", "Show status", "查看状态"));
         if cfg.backend == Backend::Custom
             && host::secret_is_set("custom-api-key")
             && let Ok(endpoint) = backend::custom_key_endpoint(&cfg)
@@ -192,6 +210,21 @@ impl AiCompletion {
         ctx: &Invocation,
     ) -> Result<Option<String>, Error> {
         match id {
+            "completion-sources" | "hide-sources" => Ok(None),
+            "clear-recent-sources" => self.run_command(id, ctx, None),
+            "inline-settings" => host::execute_command(
+                "file.settings",
+                Some(r#""editor.general.inlineCompletion""#),
+            )
+            .map_err(|_| {
+                Error::Failed(
+                    tr(
+                        "Open Settings → Editor → General → Inline Completion.",
+                        "请打开「设置 → 编辑器 → 常规 → 行内补全」。",
+                    )
+                    .into(),
+                )
+            }),
             "open-settings" => host::execute_command(
                 "file.settings",
                 Some(r#""plugins.localdev-relay-completion""#),
@@ -218,7 +251,20 @@ impl Views for AiCompletion {
         match view {
             "ask" => Ok(self.ask_view(ctx)),
             "preview" => Ok(self.preview_view(ctx)),
-            "settings" => Ok(self.settings_view()),
+            "settings" => {
+                let mut view = self.settings_view();
+                if self.sidebar.show_completion_sources {
+                    view.status = self.run_command("recent-sources", ctx, None)?;
+                    view.toolbar.push(button(
+                        "clear-recent-sources",
+                        "Clear source filenames",
+                        "清除来源文件名",
+                    ));
+                    view.toolbar
+                        .push(button("hide-sources", "Hide sources", "收起来源"));
+                }
+                Ok(view)
+            }
             _ => Err(Error::NotFound(view.into())),
         }
     }
@@ -279,7 +325,14 @@ impl Views for AiCompletion {
                 self.sidebar_actions.preview = None;
                 self.sidebar.preview_notice = None;
             }
+            ("settings", ViewEvent::Message(message)) if message == "open-settings" => {
+                self.sidebar.show_completion_sources = false;
+                self.sidebar.settings_notice = self
+                    .sidebar_settings_action("open-settings", ctx)
+                    .unwrap_or_else(|err| Some(err.to_string()));
+            }
             ("settings", ViewEvent::Button(id)) => {
+                self.sidebar.show_completion_sources = id == "completion-sources";
                 self.sidebar.settings_notice = match self.sidebar_settings_action(&id, ctx) {
                     Ok(message) => message,
                     Err(error) => Some(error.to_string()),
@@ -330,6 +383,93 @@ mod tests {
         assert!(ask.status.unwrap().contains("重新发送"));
         assert_eq!(plugin.sidebar.question, "Explain this");
         assert!(host.requests().is_empty());
+    }
+
+    #[test]
+    fn settings_show_effective_related_tab_limits() {
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        for (enabled, files, chars, summary) in [
+            (
+                true,
+                20,
+                300,
+                "Enabled · file limit 8 · total character limit 300",
+            ),
+            (
+                false,
+                2,
+                300,
+                "Disabled · file limit 2 · total character limit 300",
+            ),
+            (
+                true,
+                0,
+                300,
+                "Disabled · file limit 0 · total character limit 300",
+            ),
+            (
+                true,
+                2,
+                0,
+                "Disabled · file limit 2 · total character limit 0",
+            ),
+        ] {
+            host.set_setting("relatedTabs", &enabled.to_string());
+            host.set_setting("relatedFiles", &files.to_string());
+            host.set_setting("relatedChars", &chars.to_string());
+            let view = AiCompletion::default().settings_view();
+            assert!(matches!(view.body, Body::Html(html) if html.contains(summary)));
+        }
+    }
+
+    fn settings_html(plugin: &mut AiCompletion) -> String {
+        match plugin.settings_view().body {
+            Body::Html(html) => html,
+            _ => panic!("expected sandboxed settings"),
+        }
+    }
+
+    #[test]
+    fn sidebar_shows_only_the_active_key_status_and_management_link() {
+        let host = MockHost::install().with_capabilities(&["secrets", "storage"]);
+        host.set_secret("custom-api-key", "test-fixture");
+        for (backend, label) in [
+            ("ollama", None),
+            ("openai", Some("OpenAI API key")),
+            ("custom", Some("Custom endpoint API key")),
+        ] {
+            host.set_setting("backend", &serde_json::json!(backend).to_string());
+            if backend == "custom" {
+                host.set_setting("endpoint", r#""https://relay.test""#);
+            }
+            let html = settings_html(&mut AiCompletion::default());
+            assert!(!html.contains("<input") && !html.contains("test-fixture"));
+            assert_eq!(html.contains("Manage API key"), label.is_some());
+            if let Some(label) = label {
+                assert!(html.contains(label));
+            }
+            if backend == "custom" {
+                assert!(html.contains("Stored"));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_settings_button_opens_the_native_page() {
+        let host = MockHost::install().with_capabilities(&["ide.commands"]);
+        host.on_command("file.settings", |arg| {
+            assert_eq!(arg, Some(r#""editor.general.inlineCompletion""#));
+            Ok(None)
+        });
+        let mut plugin = AiCompletion::default();
+        plugin
+            .handle(
+                "settings",
+                ViewEvent::Button("inline-settings".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert!(plugin.sidebar.settings_notice.is_none());
     }
 
     #[test]

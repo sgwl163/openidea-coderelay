@@ -12,7 +12,14 @@ use crate::config::{Config, Fim, Trigger, should_skip};
 /// Above this, a file is almost certainly generated or minified.
 const MAX_FILE_BYTES: usize = 1_500_000;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RelatedSnippet {
+    pub path: String,
+    pub text: String,
+}
+
 pub struct Prompt<'a> {
+    pub related_snippets: Vec<RelatedSnippet>,
     pub document_prefix: &'a str,
     pub document_suffix: &'a str,
     pub path: &'a str,
@@ -49,6 +56,7 @@ pub fn build<'a>(doc: &'a Document, at: Position, cfg: &Config) -> Option<Prompt
     }
 
     Some(Prompt {
+        related_snippets: Vec::new(),
         document_prefix: tail(before, cfg.prefix_chars),
         document_suffix: head(after, cfg.suffix_chars),
         path: &doc.path,
@@ -89,8 +97,29 @@ fn in_the_middle_of_a_word(before: &str, after: &str) -> bool {
 }
 
 impl<'a> Prompt<'a> {
+    pub(crate) fn related_context(&self) -> String {
+        let mut context = String::new();
+        for snippet in &self.related_snippets {
+            context.push_str("Related file: ");
+            context.push_str(&snippet.path);
+            context.push('\n');
+            context.push_str(&snippet.text);
+            context.push_str("\n\n");
+        }
+        context
+    }
+
     pub fn completion_fields(&self) -> (Cow<'a, str>, &'a str) {
-        let prefix = self.document_prefix;
+        let prefix = if self.related_snippets.is_empty() {
+            Cow::Borrowed(self.document_prefix)
+        } else {
+            let mut context = self.related_context();
+            context.push_str("File: ");
+            context.push_str(self.path);
+            context.push('\n');
+            context.push_str(self.document_prefix);
+            Cow::Owned(context)
+        };
         let suffix = self.document_suffix;
         match self.fim {
             Fim::Qwen => (
@@ -98,7 +127,7 @@ impl<'a> Prompt<'a> {
                 "",
             ),
             Fim::CodeLlama => (format!("<PRE>{prefix}<SUF>{suffix}<MID>").into(), ""),
-            Fim::None | Fim::Auto => (Cow::Borrowed(prefix), suffix),
+            Fim::None | Fim::Auto => (prefix, suffix),
         }
     }
 }

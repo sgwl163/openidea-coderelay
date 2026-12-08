@@ -9,7 +9,7 @@ change-notes = "0.1.7 — CodeRelay uses a new publisher signing key. When updat
 categories = ["ai"]
 engines.openidea = "^1.18"
 wasm = "dist/plugin.wasm"
-activation = ["on-startup-finished", "on-event:settings-changed", "on-view:ask", "on-view:preview", "on-view:settings"]
+activation = ["on-schedule:60", "on-startup-finished", "on-event:settings-changed", "on-view:ask", "on-view:preview", "on-view:settings"]
 
 [capabilities]
 required = ["events", "storage"]
@@ -38,6 +38,7 @@ group = "coderelay"
 
 [contributes.settings]
 title = "OpenIDEA CodeRelay"
+
 schema = "settings.schema.json"
 
 [[contributes.commands]]
