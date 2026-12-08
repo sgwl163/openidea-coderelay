@@ -1,0 +1,131 @@
+{
+  "properties": {
+    "backend": {
+      "type": "string",
+      "group": "Connection",
+      "title": "Backend",
+      "description": "Ollama uses a local server. OpenAI uses api.openai.com. Custom talks to any OpenAI-compatible /v1/completions endpoint.",
+      "enum": ["ollama", "openai", "custom"],
+      "default": "ollama"
+    },
+    "endpoint": {
+      "type": "string",
+      "group": "Connection",
+      "title": "Endpoint",
+      "description": "Enter the service URL once. Apply settings to authorize the host. Use the AI status menu to test the connection or confirm a new key destination.",
+      "default": ""
+    },
+    "model": {
+      "type": "string",
+      "group": "Connection",
+      "title": "Model",
+      "description": "Choose a model from the AI status menu. The status bar shows the active model, and your choice is saved across restarts. To override it, enter a different model ID here and apply the settings.",
+      "default": ""
+    },
+    "trigger": {
+      "type": "string",
+      "group": "Advanced",
+      "title": "When to suggest",
+      "description": "smart suggests at line ends, next to whitespace, and at common delimiters. line-end limits suggestions to line ends. before-punctuation also allows trailing closing brackets and punctuation. always allows any caret position, including inside a word.",
+      "enum": ["smart", "line-end", "before-punctuation", "always"],
+      "default": "smart"
+    },
+    "api": {
+      "type": "string",
+      "group": "Connection",
+      "title": "API",
+      "description": "auto uses /v1/completions for Ollama and instruct models, /v1/chat/completions for modern OpenAI models, and retries a custom server on chat when completions is missing.",
+      "enum": ["auto", "completions", "chat"],
+      "default": "auto"
+    },
+    "fim": {
+      "type": "string",
+      "group": "Advanced",
+      "title": "Fill-in-the-middle format",
+      "description": "auto keeps the server-side suffix field, which works with Ollama and OpenAI-compatible APIs. none does the same explicitly. qwen and codellama embed the model's FIM tokens in the prompt; use them only with a server that passes prompts through raw.",
+      "enum": ["auto", "none", "qwen", "codellama"],
+      "default": "auto"
+    },
+    "maxTokens": {
+      "type": "integer",
+      "group": "Advanced",
+      "title": "Max tokens",
+      "description": "Upper bound for one suggestion.",
+      "default": 192
+    },
+    "maxLines": {
+      "type": "integer",
+      "group": "Advanced",
+      "title": "Max lines",
+      "description": "Truncate longer suggestions to this many lines. 0 disables the limit.",
+      "default": 8
+    },
+    "timeoutMs": {
+      "type": "integer",
+      "group": "Advanced",
+      "title": "Timeout (ms)",
+      "description": "How long to wait for the model. Inline suggestions should stay short.",
+      "default": 4000
+    },
+    "prefixChars": {
+      "type": "integer",
+      "group": "Advanced",
+      "title": "Prefix context (chars)",
+      "description": "How much text before the caret is sent.",
+      "default": 3000
+    },
+    "suffixChars": {
+      "type": "integer",
+      "group": "Advanced",
+      "title": "Suffix context (chars)",
+      "description": "How much text after the caret is sent. 0 disables the suffix.",
+      "default": 1000
+    },
+    "languages": {
+      "type": "array",
+      "group": "Advanced",
+      "title": "Only these languages",
+      "description": "Editor language ids (rust, go, typescript, …). Empty means every language.",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "skipGlobs": {
+      "type": "array",
+      "group": "Advanced",
+      "title": "Skip these files",
+      "description": "Globs matched against the file name, or against the full path when the pattern contains a slash. Secrets and generated files are skipped by default.",
+      "items": { "type": "string" },
+      "default": [
+        ".env",
+        ".env.*",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".pgpass",
+        ".htpasswd",
+        "secrets.*",
+        "credentials.*",
+        "*.pem",
+        "*.key",
+        "*.p12",
+        "*.pfx",
+        "*.p8",
+        "*.keystore",
+        "*.jks",
+        "*.kdbx",
+        "id_rsa*",
+        "id_ed25519*",
+        "id_ecdsa*",
+        "*.min.js",
+        "*.min.css",
+        "*.map",
+        "**/node_modules/**",
+        "**/.git/**",
+        "**/dist/**",
+        "**/build/**",
+        "**/target/**",
+        "**/vendor/**"
+      ]
+    }
+  }
+}

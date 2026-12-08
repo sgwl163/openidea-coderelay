@@ -1,0 +1,100 @@
+id = "localdev.relay-completion"
+name = "OpenIDEA CodeRelay"
+version = "0.1.6"
+description = "Inline code suggestions (ghost text) and quick fixes for diagnostics or selected code from Ollama or any OpenAI-compatible endpoint, with a settings page, status bar, chat fallback, model switching from the AI status menu and actionable errors."
+authors = ["OpenIDEA CodeRelay contributors", "depishev (upstream)"]
+license = "Apache-2.0"
+icon = "icon.svg"
+change-notes = "0.1.6 — automatic completion timeouts stay in the status bar; manual connection tests still report failures."
+categories = ["ai"]
+engines.openidea = "^1.18"
+wasm = "dist/plugin.wasm"
+activation = ["on-startup-finished", "on-event:settings-changed", "on-view:ask", "on-view:preview", "on-view:settings"]
+
+[capabilities]
+required = ["events", "storage"]
+# The default endpoints are covered by the first two grants. Any other endpoint
+# is approved by the user when the `endpoint` setting is applied in Settings.
+# Both read grants let the plugin match diagnostics to the current document version.
+optional = ["net:localhost", "net:api.openai.com", "net:setting:endpoint", "net.http:setting:endpoint", "secrets", "project.read", "editor.read", "editor.write", "ide.commands"]
+
+[[contributes.views]]
+id = "ask"
+title = "CodeRelay"
+location = "right"
+group = "coderelay"
+
+[[contributes.views]]
+id = "preview"
+title = "Preview"
+location = "right"
+group = "coderelay"
+
+[[contributes.views]]
+id = "settings"
+title = "Settings"
+location = "right"
+group = "coderelay"
+
+[contributes.settings]
+title = "OpenIDEA CodeRelay"
+schema = "settings.schema.json"
+
+[[contributes.commands]]
+id = "bind-key"
+title = "OpenIDEA CodeRelay: Authorize API Key Destination"
+category = "OpenIDEA CodeRelay"
+
+[[contributes.providers]]
+kinds = ["inline-completion", "code-actions"]
+languages = ["*"]
+
+[[contributes.secrets]]
+name = "api-key"
+label = "OpenAI API key"
+description = "Used only with the OpenAI backend at api.openai.com."
+
+[[contributes.secrets]]
+name = "custom-api-key"
+label = "Custom endpoint API key"
+description = "Sent only to the endpoint configured in Settings."
+
+[[contributes.commands]]
+id = "toggle"
+title = "OpenIDEA CodeRelay: Enable / Disable"
+category = "OpenIDEA CodeRelay"
+
+[[contributes.commands]]
+id = "test"
+title = "OpenIDEA CodeRelay: Test Connection"
+category = "OpenIDEA CodeRelay"
+
+[[contributes.commands]]
+id = "select-model"
+title = "OpenIDEA CodeRelay: Switch Model"
+category = "OpenIDEA CodeRelay"
+
+[[contributes.commands]]
+id = "status"
+title = "OpenIDEA CodeRelay: Show Status"
+category = "OpenIDEA CodeRelay"
+
+[[contributes.commands]]
+id = "setup"
+title = "OpenIDEA CodeRelay: Setup Help"
+category = "OpenIDEA CodeRelay"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "toggle"
+submenu = "OpenIDEA CodeRelay"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "test"
+submenu = "OpenIDEA CodeRelay"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "select-model"
+submenu = "OpenIDEA CodeRelay"

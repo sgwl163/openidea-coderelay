@@ -1,0 +1,361 @@
+use openidea_plugin::views::{Body, Button, Field, FieldValue, View, ViewEvent, Viewport, Views};
+use openidea_plugin::{Error, Invocation, Plugin, host};
+
+use crate::{AiCompletion, backend, config::Backend, tr};
+
+#[derive(Default)]
+pub(crate) struct SidebarState {
+    question: String,
+    displayed_reference: Option<String>,
+    ask_notice: Option<String>,
+    preview_notice: Option<String>,
+    settings_notice: Option<String>,
+}
+
+fn label(key: &str, title: &str, text: &str) -> Field {
+    Field::new(key, title, FieldValue::label(text))
+}
+
+fn readonly(key: &str, title: &str, text: &str) -> Field {
+    Field::new(key, title, FieldValue::readonly_text(text, true))
+}
+
+fn button(id: &str, english: &str, chinese: &str) -> Button {
+    Button::new(id, tr(english, chinese))
+}
+
+fn with_notice(mut view: View, notice: &Option<String>) -> View {
+    view.status.clone_from(notice);
+    view
+}
+
+fn editor_reference(ctx: &Invocation) -> String {
+    let Some(editor) = ctx.editor() else {
+        return tr("No active file", "无活动文件").into();
+    };
+    let path = editor.path();
+    let Some(r) = editor.selections().ok().and_then(|s| s.first().copied()) else {
+        return path;
+    };
+    let line = u64::from(r.start.line) + 1;
+    if r.start == r.end {
+        return format!("{path}:{line}");
+    }
+    format!(
+        "{path}:{line}:{}–{}:{}",
+        u64::from(r.start.character) + 1,
+        u64::from(r.end.line) + 1,
+        u64::from(r.end.character) + 1
+    )
+}
+
+impl AiCompletion {
+    fn ask_view(&mut self, ctx: &Invocation) -> View {
+        let reference = editor_reference(ctx);
+        self.sidebar.displayed_reference = Some(reference.clone());
+        let mut fields = vec![
+            label(
+                "source",
+                tr(
+                    "Editor context at send time (selection or current line)",
+                    "发送时的编辑器上下文（选区或当前行）",
+                ),
+                &reference,
+            ),
+            Field::new(
+                "question",
+                tr("Question", "问题"),
+                FieldValue::Multiline(self.sidebar.question.clone()),
+            ),
+        ];
+        for (index, turn) in self.sidebar_actions.turns.iter().enumerate().rev() {
+            fields.push(readonly(
+                &format!("question-{index}"),
+                tr("You", "你的问题"),
+                &turn.question,
+            ));
+            if let Some(reference) = &turn.reference {
+                fields.push(label(
+                    &format!("source-{index}"),
+                    tr("Source sent", "已发送的引用"),
+                    reference,
+                ));
+            }
+            fields.push(readonly(
+                &format!("answer-{index}"),
+                tr("Answer", "回答"),
+                &turn.answer,
+            ));
+        }
+        with_notice(
+            View::new(Body::Form(fields))
+                .button(button("send", "Send", "发送"))
+                .button(button("clear", "Clear conversation", "清空对话")),
+            &self.sidebar.ask_notice,
+        )
+    }
+
+    fn preview_view(&self, ctx: &Invocation) -> View {
+        let preview = self.sidebar_actions.preview.as_ref();
+        let mut fields = Vec::new();
+        if let Some(preview) = preview {
+            fields.push(label(
+                "path",
+                tr("File to change", "待修改文件"),
+                &preview.path,
+            ));
+            for (index, change) in preview.changes.iter().enumerate() {
+                let line = change.line;
+                fields.push(readonly(
+                    &format!("before-{index}"),
+                    &tr_format!("Line {line} · Before", "第 {line} 行 · 修改前"),
+                    &change.before,
+                ));
+                fields.push(readonly(
+                    &format!("after-{index}"),
+                    &tr_format!("Line {line} · After", "第 {line} 行 · 修改后"),
+                    &change.after,
+                ));
+            }
+        } else {
+            fields.push(label(
+                "source",
+                tr("Selection or current line", "选区或当前行"),
+                &editor_reference(ctx),
+            ));
+            fields.push(label(
+                "review",
+                tr("Fix preview", "修复预览"),
+                tr(
+                    "Generate a fix to review the changes before applying them.",
+                    "生成修复后，可逐项对照修改，再决定是否应用。",
+                ),
+            ));
+        }
+        with_notice(
+            View::new(Body::Form(fields))
+                .button(button("generate", "Generate fix", "生成修复"))
+                .button(button("apply", "Apply changes", "应用修改").enabled(preview.is_some()))
+                .button(button("discard", "Discard", "放弃修改").enabled(preview.is_some())),
+            &self.sidebar.preview_notice,
+        )
+    }
+
+    fn settings_view(&mut self) -> View {
+        let cfg = self.config();
+        let enabled = if cfg.enabled {
+            tr("Enabled", "已启用")
+        } else {
+            tr("Disabled", "已停用")
+        };
+        let fields = vec![
+            label("enabled", tr("Inline completion", "行内补全"), enabled),
+            label("backend", tr("Backend", "服务类型"), cfg.backend.label()),
+            label("model", tr("Model", "模型"), &cfg.model),
+            label("endpoint", tr("Endpoint", "服务地址"), &cfg.endpoint),
+            readonly(
+                "diagnostics",
+                tr("Connection and completion", "连接与补全状态"),
+                &self.diagnostic_text(&cfg),
+            ),
+        ];
+        let mut view = View::new(Body::Form(fields))
+            .button(button("open-settings", "Open settings", "打开设置").icon("settings"))
+            .button(button("select-model", "Switch model", "切换模型"))
+            .button(button("test", "Test connection", "测试连接").icon("run"))
+            .button(if cfg.enabled {
+                button("toggle", "Disable", "停用")
+            } else {
+                button("toggle", "Enable", "启用")
+            })
+            .button(button("setup", "Setup help", "配置指南").icon("help"));
+        if cfg.backend == Backend::Custom
+            && host::secret_is_set("custom-api-key")
+            && let Ok(endpoint) = backend::custom_key_endpoint(&cfg)
+            && !backend::key_destination_approved(endpoint)
+        {
+            // Carry the destination shown at render time so run_command can reject a stale click.
+            view.toolbar.push(
+                Button::new(
+                    &format!("bind-key:{endpoint}"),
+                    &tr_format!("Authorize key for {endpoint}", "授权向 {endpoint} 发送密钥"),
+                )
+                .icon("key"),
+            );
+        }
+        with_notice(view, &self.sidebar.settings_notice)
+    }
+
+    fn sidebar_settings_action(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+    ) -> Result<Option<String>, Error> {
+        match id {
+            "open-settings" => host::execute_command(
+                "file.settings",
+                Some(r#""plugins.localdev-relay-completion""#),
+            )
+            .map_err(|error| {
+                Error::Failed(tr_format!(
+                    "Open Settings → Plugins → OpenIDEA CodeRelay manually. {error}",
+                    "请手动打开「设置 → 插件 → OpenIDEA CodeRelay」。{error}"
+                ))
+            }),
+            "select-model" | "test" | "toggle" | "setup" | "status" => {
+                self.run_command(id, ctx, None)
+            }
+            _ => match id.strip_prefix("bind-key:") {
+                Some(destination) => self.run_command("bind-key", ctx, Some(destination)),
+                None => Ok(None),
+            },
+        }
+    }
+}
+
+impl Views for AiCompletion {
+    fn render(&mut self, view: &str, _: Option<Viewport>, ctx: &Invocation) -> Result<View, Error> {
+        match view {
+            "ask" => Ok(self.ask_view(ctx)),
+            "preview" => Ok(self.preview_view(ctx)),
+            "settings" => Ok(self.settings_view()),
+            _ => Err(Error::NotFound(view.into())),
+        }
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        match (view, event) {
+            ("ask", ViewEvent::Field(key, value)) if key == "question" => {
+                self.sidebar.question = value;
+                self.sidebar.ask_notice = None;
+            }
+            ("ask", ViewEvent::Button(id)) if id == "send" => {
+                let question = self.sidebar.question.trim().to_owned();
+                if question.is_empty() {
+                    self.sidebar.ask_notice =
+                        Some(tr("Enter a question first.", "请先输入问题。").into());
+                } else if self
+                    .sidebar
+                    .displayed_reference
+                    .as_ref()
+                    .is_some_and(|shown| shown != &editor_reference(ctx))
+                {
+                    self.sidebar.ask_notice = Some(
+                        tr(
+                            "The editor context changed. Review the source above and send again.",
+                            "编辑器上下文已变化。请核对上方引用后重新发送。",
+                        )
+                        .into(),
+                    );
+                } else {
+                    match self.sidebar_ask(ctx, &question) {
+                        Ok(()) => {
+                            self.sidebar.question.clear();
+                            self.sidebar.ask_notice = None;
+                        }
+                        Err(error) => self.sidebar.ask_notice = Some(error.to_string()),
+                    }
+                }
+            }
+            ("ask", ViewEvent::Button(id)) if id == "clear" => {
+                self.sidebar_actions.turns.clear();
+                self.sidebar.question.clear();
+                self.sidebar.ask_notice = None;
+            }
+            ("preview", ViewEvent::Button(id)) if id == "generate" => {
+                self.sidebar_actions.preview = None;
+                self.sidebar.preview_notice =
+                    self.sidebar_preview(ctx).err().map(|e| e.to_string());
+            }
+            ("preview", ViewEvent::Button(id))
+                if id == "apply" && self.sidebar_actions.preview.is_some() =>
+            {
+                self.sidebar.preview_notice = Some(match self.sidebar_apply(ctx) {
+                    Ok(()) => tr("Changes applied.", "已应用修改。").into(),
+                    Err(error) => error.to_string(),
+                });
+            }
+            ("preview", ViewEvent::Button(id)) if id == "discard" => {
+                self.sidebar_actions.preview = None;
+                self.sidebar.preview_notice = None;
+            }
+            ("settings", ViewEvent::Button(id)) => {
+                self.sidebar.settings_notice = match self.sidebar_settings_action(&id, ctx) {
+                    Ok(message) => message,
+                    Err(error) => Some(error.to_string()),
+                };
+            }
+            ("ask" | "preview" | "settings", _) => return Ok(()),
+            _ => return Err(Error::NotFound(view.into())),
+        }
+        host::refresh_view(view);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn drafts_survive_tab_changes_and_a_changed_source_requires_review() {
+        let host = MockHost::install().with_capabilities(&["editor.read", "storage"]);
+        let caret = [(0, 1, 0, 1)];
+        host.open_editor("/project/a.rs", "rust", "one", &caret);
+        let mut plugin = AiCompletion::default();
+        plugin.render("ask", None, &host.invocation()).unwrap();
+        let question = ViewEvent::Field("question".into(), "Explain this".into());
+        plugin.handle("ask", question, &host.invocation()).unwrap();
+        host.set_locale("zh-CN");
+        let preview = plugin.render("preview", None, &host.invocation()).unwrap();
+        assert_eq!(preview.toolbar[0].label, "生成修复");
+        assert!(
+            !preview
+                .toolbar
+                .iter()
+                .find(|b| b.id == "apply")
+                .unwrap()
+                .enabled
+        );
+        let ask = plugin.render("ask", None, &host.invocation()).unwrap();
+        assert!(
+            matches!(ask.body, Body::Form(fields) if fields.iter().any(|f| f.value == FieldValue::Multiline("Explain this".into())))
+        );
+        host.open_editor("/project/b.rs", "rust", "two", &caret);
+        plugin
+            .handle("ask", ViewEvent::Button("send".into()), &host.invocation())
+            .unwrap();
+        let ask = plugin.render("ask", None, &host.invocation()).unwrap();
+        assert!(ask.status.unwrap().contains("重新发送"));
+        assert_eq!(plugin.sidebar.question, "Explain this");
+        assert!(host.requests().is_empty());
+    }
+
+    #[test]
+    fn settings_button_opens_the_plugin_page_or_gives_its_manual_path() {
+        let mut plugin = AiCompletion::default();
+        let click = || ViewEvent::Button("open-settings".into());
+        let host = MockHost::install();
+        plugin
+            .handle("settings", click(), &host.invocation())
+            .unwrap();
+        assert!(
+            plugin
+                .sidebar
+                .settings_notice
+                .as_deref()
+                .unwrap()
+                .contains("Settings → Plugins → OpenIDEA CodeRelay")
+        );
+        let host = host.with_capabilities(&["ide.commands"]);
+        host.on_command("file.settings", |arg| {
+            assert_eq!(arg, Some(r#""plugins.localdev-relay-completion""#));
+            Ok(None)
+        });
+        plugin
+            .handle("settings", click(), &host.invocation())
+            .unwrap();
+        assert!(plugin.sidebar.settings_notice.is_none());
+    }
+}

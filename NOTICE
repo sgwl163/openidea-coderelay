@@ -1,0 +1,6 @@
+This product includes software from OpenIDEA
+(https://github.com/l0ng-ai/openidea), Copyright 2026 OpenIDEA contributors,
+licensed under the Apache License 2.0.
+
+The original plugin is `plugins/official/ai-completion` in that repository.
+OpenIDEA CodeRelay is an independent derivative of DuraCHYo/openidea-ai-completion v0.3.0 (https://github.com/DuraCHYo/openidea-ai-completion), with changes to plugin identity, model selection, and custom endpoint credential handling.
