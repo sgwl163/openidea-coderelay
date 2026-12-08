@@ -115,8 +115,7 @@ pub struct AiCompletion {
     cfg: Option<Rc<Config>>,
     last_error: Option<String>,
     last_error_kind: Option<FailureKind>,
-    /// One-entry cache: the same prefix/suffix must not hit the model again.
-    cached: Option<(u64, Option<String>)>,
+    cached: Option<CachedCompletion>,
     /// After a failure, do not hammer a dead server on every keystroke.
     retry_after: Option<Instant>,
     rate_limit_until: Option<(String, Instant)>,
@@ -130,6 +129,14 @@ pub struct AiCompletion {
     last_completion: CompletionOutcome,
     last_request_ms: Option<u128>,
     chat_route_until: Option<Instant>,
+}
+
+const EMPTY_COMPLETION_TTL: Duration = Duration::from_secs(2);
+
+struct CachedCompletion {
+    key: u64,
+    text: Option<String>,
+    received: Instant,
 }
 
 struct RecentSources {
@@ -902,10 +909,11 @@ impl Providers for AiCompletion {
         };
         prompt.related_snippets = self.related.snippets(doc, at, &cfg);
         let key = context_key(&cfg, &prompt);
-        if let Some((cached_key, cached)) = &self.cached
-            && *cached_key == key
+        if let Some(entry) = &self.cached
+            && entry.key == key
+            && (entry.text.is_some() || entry.received.elapsed() < EMPTY_COMPLETION_TTL)
         {
-            let cached = cached.clone();
+            let cached = entry.text.clone();
             let outcome = if cached.is_some() {
                 CompletionOutcome::Suggestion
             } else {
@@ -924,7 +932,11 @@ impl Providers for AiCompletion {
         match result {
             Ok(CompletionResponse::Text(raw)) => {
                 let text = raw.and_then(|raw| postprocess::clean(&raw, &prompt, cfg.max_lines));
-                self.cached = Some((key, text.clone()));
+                self.cached = Some(CachedCompletion {
+                    key,
+                    text: text.clone(),
+                    received: Instant::now(),
+                });
                 let outcome = if text.is_some() {
                     CompletionOutcome::Suggestion
                 } else {
@@ -1692,6 +1704,42 @@ mod tests {
         assert_eq!(text, "最近一次已确认的行内补全请求使用的文件\na.rs");
         plugin.handle_events(&[Event::ProjectClosed("/p".into())], &host.invocation());
         assert!(plugin.recent_sources.is_none());
+    }
+
+    #[test]
+    fn retrying_an_empty_blank_line_can_get_a_suggestion_without_typing() {
+        let host = host(&["events", "net:localhost"]);
+        let mut plugin = AiCompletion::default();
+        let doc = doc("fn run() {\n    \n}");
+        let at = Position::new(1, 4);
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"choices":[{"text":""}]}"#.to_vec(),
+            })
+        });
+        assert!(plugin.inline_completion(&doc, at).is_none());
+        assert!(plugin.inline_completion(&doc, at).is_none());
+        assert_eq!(host.requests().len(), 1);
+        plugin.cached.as_mut().unwrap().received -= EMPTY_COMPLETION_TTL;
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"choices":[{"text":"work();"}]}"#.to_vec(),
+            })
+        });
+        assert_eq!(
+            plugin.inline_completion(&doc, at).unwrap().insert_text,
+            "work();"
+        );
+        plugin.cached.as_mut().unwrap().received -= EMPTY_COMPLETION_TTL;
+        assert_eq!(
+            plugin.inline_completion(&doc, at).unwrap().insert_text,
+            "work();"
+        );
+        assert_eq!(host.requests().len(), 2);
     }
 
     #[test]
