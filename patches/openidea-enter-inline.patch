@@ -1,0 +1,31 @@
+--- a/src/editor/lsp/inlineCompletion.ts
++++ b/src/editor/lsp/inlineCompletion.ts
+@@ -7,7 +7,7 @@
+  * goes on; only servers advertising `inlineCompletionProvider` are asked.
+  */
+ import { completionStatus } from "@codemirror/autocomplete";
+-import { EditorSelection, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
++import { Transaction, EditorSelection, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
+ import { Decoration, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
+ import { registerActions, type Action } from "@/platform/actions";
+ import { setContext } from "@/platform/context";
+@@ -189,7 +189,18 @@
+ }
+ 
+ const typedChange = (u: ViewUpdate) =>
+-  u.transactions.some((tr) => tr.isUserEvent("input.type") || tr.isUserEvent("delete"));
++  u.transactions.some((tr) => {
++    if (tr.isUserEvent("input.type") || tr.isUserEvent("delete")) return true;
++    // CodeMirror's newline-and-indent command uses the generic input event.
++    if (tr.annotation(Transaction.userEvent) !== "input") return false;
++    let newline = false;
++    tr.changes.iterChanges((_from, _to, _start, _end, inserted) => {
++      if (inserted.lines > 1 && /^
++[	 ]*(?:
++[	 ]*)?$/.test(inserted.toString())) newline = true;
++    });
++    return newline;
++  });
+ 
+ const inlinePlugin = ViewPlugin.fromClass(
+   class {
