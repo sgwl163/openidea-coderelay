@@ -1,0 +1,50 @@
+--- a/src/platform/keymap.ts
++++ b/src/platform/keymap.ts
+@@ -751,7 +751,8 @@
+ 
+ /** A character this key would have typed if the shortcut had not consumed it (⌥ on macOS, AltGr). */
+ function typedCharacterOf(e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey">): string | undefined {
+-  return e.key.length === 1 && !e.metaKey && !e.ctrlKey ? e.key : undefined;
++  // A Windows Alt shortcut reports a printable key even though it does not type it.
++  return isMacHost() && e.key.length === 1 && !e.metaKey && !e.ctrlKey ? e.key : undefined;
+ }
+ 
+ function isTextTarget(target: EventTarget | null): boolean {
+--- a/src/editor/lsp/inlineCompletion.test.ts
++++ b/src/editor/lsp/inlineCompletion.test.ts
+@@ -56,6 +56,7 @@
+     }),
+     parent: document.body,
+   });
++  view.focus();
+   views.push(view);
+   return view;
+ }
+@@ -68,6 +69,27 @@
+ }
+ 
+ describe("inline completion", () => {
++  it("requests once after Enter and prioritizes a manual request during the pause", async () => {
++    const { insertNewlineAndIndent } = await import("@codemirror/commands");
++    const prefix = 'const aliases = {' + String.fromCharCode(10) + '  english: "en",';
++    const view = editor(prefix + String.fromCharCode(10) + "};", prefix.length);
++    vi.useFakeTimers();
++    try {
++      ipc.lspInlineCompletion.mockResolvedValue({ status: "ok", data: [item('french: "fr",')] });
++      insertNewlineAndIndent(view);
++      await vi.advanceTimersByTimeAsync(1000);
++      expect(ghostDom(view)).toBe('french: "fr",');
++      expect(ipc.lspInlineCompletion).toHaveBeenCalledTimes(1);
++      dismissInline(view);
++      insertNewlineAndIndent(view);
++      expect(await requestInline(view, false)).toBe(true);
++      await vi.advanceTimersByTimeAsync(1000);
++      expect(ipc.lspInlineCompletion.mock.calls.map((call) => call[3])).toEqual([true, false]);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
+   it("shows the server's suggestion as ghost text at the caret", async () => {
+     const view = editor("let x = fo");
+     expect(

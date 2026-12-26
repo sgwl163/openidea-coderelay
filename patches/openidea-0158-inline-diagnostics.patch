@@ -1,0 +1,711 @@
+diff --git a/crates/ide-host/src/ops/lsp.rs b/crates/ide-host/src/ops/lsp.rs
+index 872f67d..c7cce5f 100644
+--- a/crates/ide-host/src/ops/lsp.rs
++++ b/crates/ide-host/src/ops/lsp.rs
+@@ -373,9 +373,13 @@ pub async fn lsp_inline_completion(
+     let plugin = match plugin_providers(host, window, doc, ProviderKind::InlineCompletion) {
+         Some((plugins, d)) if !matches!(&result, Ok(items) if !items.is_empty()) => {
+             let cancel = cancel.clone();
++            let window = window.to_owned();
+             plugin_call(move || {
+                 let offered = plugins.offers_inline_completion(&d.language);
+-                (offered, plugins.provide_inline_completion(&d, pos, &cancel).map(|(_, s)| s))
++                (
++                    offered,
++                    plugins.inline_completion_for_request(&d, pos, &cancel, Some((&window, request))).map(|(_, s)| s),
++                )
+             })
+             .await
+         }
+diff --git a/crates/ide-host/src/plugins/providers.rs b/crates/ide-host/src/plugins/providers.rs
+index c635792..6350637 100644
+--- a/crates/ide-host/src/plugins/providers.rs
++++ b/crates/ide-host/src/plugins/providers.rs
+@@ -909,6 +909,16 @@ impl PluginHost {
+         doc: &ProviderDocument,
+         at: ide_core::Pos,
+         cancel: &CancellationToken,
++    ) -> Option<(String, InlineSuggestion)> {
++        self.inline_completion_for_request(doc, at, cancel, None)
++    }
++
++    pub(crate) fn inline_completion_for_request(
++        &self,
++        doc: &ProviderDocument,
++        at: ide_core::Pos,
++        cancel: &CancellationToken,
++        request: Option<(&str, ide_core::RequestId)>,
+     ) -> Option<(String, InlineSuggestion)> {
+         for p in self.provider_plugins(ProviderKind::InlineCompletion, &doc.language) {
+             if cancel.is_cancelled() {
+@@ -920,8 +930,11 @@ impl PluginHost {
+             }
+             let (d, timeout) = (doc.clone(), self.limits.timeout);
+             let started = Instant::now();
+-            let result =
+-                actor.call_cancellable(cancel, CANCEL_GRACE, move |rt| rt.provide_inline_completion(&d, at, timeout));
++            let context =
++                request.map(|(window, id)| serde_json::json!({ "window": window, "request": id }).to_string());
++            let result = actor.call_cancellable(cancel, CANCEL_GRACE, move |rt| {
++                rt.provide_inline_completion_with_context(&d, at, timeout, context)
++            });
+             if let Some(Some(s)) = self.finish_provider_call(&p, &actor, started, result) {
+                 return Some((p.id().to_owned(), s));
+             }
+diff --git a/crates/ide-plugin/src/runtime.rs b/crates/ide-plugin/src/runtime.rs
+index 70e2188..eac461d 100644
+--- a/crates/ide-plugin/src/runtime.rs
++++ b/crates/ide-plugin/src/runtime.rs
+@@ -1031,6 +1031,7 @@ pub struct StoreData {
+     pub(crate) subject: ide_extension::ledger::Subject,
+     pub(crate) host: Arc<dyn HostApi>,
+     pub(crate) invocation: Invocation,
++    pub(crate) inline_request: Option<String>,
+     /// The running call is a command or an event.
+     pub(crate) interactive: bool,
+     /// The user ran it: a command, or a view action other than a web view message.
+@@ -1328,6 +1329,7 @@ impl Runtime {
+             subject: setup.subject,
+             host: setup.host,
+             invocation: Invocation::default(),
++            inline_request: None,
+             interactive: false,
+             user_invoked: false,
+             action_prompt_client: None,
+@@ -2049,9 +2051,24 @@ impl Runtime {
+         doc: &ProviderDocument,
+         at: ide_core::Pos,
+         timeout: Duration,
++    ) -> Result<Option<InlineSuggestion>, CallError> {
++        self.provide_inline_completion_with_context(doc, at, timeout, None)
++    }
++
++    pub fn provide_inline_completion_with_context(
++        &mut self,
++        doc: &ProviderDocument,
++        at: ide_core::Pos,
++        timeout: Duration,
++        request: Option<String>,
+     ) -> Result<Option<InlineSuggestion>, CallError> {
+         let d = doc_to_wit(doc);
+-        let s = self.provider_call(timeout, |p, s| p.call_inline_completion(s, &d, pos_to_wit(at)))?;
++        let s = self.provider_call(timeout, move |p, s| {
++            s.data_mut().inline_request = request;
++            let result = p.call_inline_completion(&mut *s, &d, pos_to_wit(at));
++            s.data_mut().inline_request = None;
++            result
++        })?;
+         Ok(s.map(|s| InlineSuggestion {
+             insert_text: clip(s.insert_text, 64 << 10),
+             replace: s.replace.map(range_from_wit),
+diff --git a/crates/ide-plugin/src/wit_host.rs b/crates/ide-plugin/src/wit_host.rs
+index 0ce422f..f7dd4af 100644
+--- a/crates/ide-plugin/src/wit_host.rs
++++ b/crates/ide-plugin/src/wit_host.rs
+@@ -2740,6 +2740,9 @@ impl views::Host for StoreData {
+ 
+ impl settings::Host for StoreData {
+     fn get(&mut self, key: String) -> wasmtime::Result<Option<String>> {
++        if key == "openidea.inlineCompletion.request" {
++            return Ok(self.inline_request.clone());
++        }
+         let root = if self.invocation.global_settings { None } else { self.invocation.workspace_root.clone() };
+         Ok(self.host.setting(root.as_deref(), &clip(key, 128)))
+     }
+diff --git a/src/editor/lsp/inlineCompletion.test.ts b/src/editor/lsp/inlineCompletion.test.ts
+index f6047d4..5f72f16 100644
+--- a/src/editor/lsp/inlineCompletion.test.ts
++++ b/src/editor/lsp/inlineCompletion.test.ts
+@@ -1,12 +1,24 @@
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { EditorSelection, EditorState } from "@codemirror/state";
+ import { EditorView } from "@codemirror/view";
++import { insertNewlineAndIndent } from "@codemirror/commands";
++import { inlineStatusArgument } from "@/platform/inlineCompletionDiagnostics";
++import { useProject } from "@/platform/project";
++import { usePlatform } from "@/platform/platformInfo";
+ import type { InlineCompletionItem } from "@/bindings";
+ 
+ const ipc = vi.hoisted(() => ({
+   lspInlineCompletion: vi.fn(),
+   lspExecuteCommand: vi.fn(async () => ({ status: "ok" as const, data: null })),
+   cancelRequest: vi.fn(async () => ({ status: "ok" as const, data: null })),
++  pluginRunCommand: vi.fn<typeof import("@/bindings").commands.pluginRunCommand>(async () => ({
++    status: "ok",
++    data: null,
++  })),
++  pluginViewEvent: vi.fn<typeof import("@/bindings").commands.pluginViewEvent>(async () => ({
++    status: "ok",
++    data: null,
++  })),
+ }));
+ vi.mock("@/platform/ipc", async (orig) => {
+   const real = await orig<typeof import("@/platform/ipc")>();
+@@ -27,6 +39,15 @@ const {
+ } = await import("./inlineCompletion");
+ const { lspDoc } = await import("./lsp");
+ const { clearBackoffs } = await import("./availability");
++const { pluginsBackend } = await import("@/features/plugins/backend");
++
++vi.mock("@/platform/auxWindow", async (orig) => ({
++  ...(await orig<typeof import("@/platform/auxWindow")>()),
++  windowLabel: () => "project-2",
++}));
++
++const relay = "localdev.relay-completion";
++const diagnostic = () => JSON.parse(inlineStatusArgument(relay, "status")!).inlineCompletion;
+ 
+ const item = (insertText: string, extra: Partial<InlineCompletionItem> = {}): InlineCompletionItem => ({
+   insertText,
+@@ -40,7 +61,9 @@ const item = (insertText: string, extra: Partial<InlineCompletionItem> = {}): In
+ const views: EditorView[] = [];
+ afterEach(() => {
+   views.splice(0).forEach((v) => v.destroy());
++  ipc.lspInlineCompletion.mockReset();
+   vi.clearAllMocks();
++  useProject.setState({ settings: null });
+   clearBackoffs();
+ });
+ 
+@@ -69,27 +92,100 @@ async function suggest(view: EditorView, ...items: InlineCompletionItem[]) {
+ }
+ 
+ describe("inline completion", () => {
+-  it("requests once after Enter and prioritizes a manual request during the pause", async () => {
+-    const { insertNewlineAndIndent } = await import("@codemirror/commands");
+-    const prefix = 'const aliases = {' + String.fromCharCode(10) + '  english: "en",';
+-    const view = editor(prefix + String.fromCharCode(10) + "};", prefix.length);
++  it("measures the Enter queue and ties the shown ghost to the actual backend request", async () => {
++    useProject.setState({ settings: { editor: { inlineCompletion: { onlyOnPause: true, pauseMs: 500 } } } as never });
++    const prefix = 'const aliases = {\n  english: "en",';
++    const view = editor(prefix + "\n};", prefix.length);
+     vi.useFakeTimers();
+     try {
+       ipc.lspInlineCompletion.mockResolvedValue({ status: "ok", data: [item('french: "fr",')] });
+       insertNewlineAndIndent(view);
+-      await vi.advanceTimersByTimeAsync(1000);
++      const queued = diagnostic();
++      expect(queued).toMatchObject({ window: "project-2", trigger: "enter", phase: "queued", waitMs: null });
++      await vi.advanceTimersByTimeAsync(499);
++      expect(ipc.lspInlineCompletion).not.toHaveBeenCalled();
++      await vi.advanceTimersByTimeAsync(1);
+       expect(ghostDom(view)).toBe('french: "fr",');
+-      expect(ipc.lspInlineCompletion).toHaveBeenCalledTimes(1);
+-      dismissInline(view);
++      expect(ipc.lspInlineCompletion).toHaveBeenCalledExactlyOnceWith(queued.request, 3, expect.any(Object), true);
++      expect(diagnostic()).toEqual({ ...queued, phase: "shown", waitMs: 500 });
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("uses a fresh manual ID and cancels the queued Enter", async () => {
++    const view = editor("const aliases = {");
++    vi.useFakeTimers();
++    try {
++      ipc.lspInlineCompletion.mockResolvedValue({ status: "ok", data: [] });
+       insertNewlineAndIndent(view);
+-      expect(await requestInline(view, false)).toBe(true);
++      const queued = diagnostic();
++      expect(queued).toMatchObject({ trigger: "enter", phase: "queued" });
++      expect(await requestInline(view, false)).toBe(false);
+       await vi.advanceTimersByTimeAsync(1000);
+-      expect(ipc.lspInlineCompletion.mock.calls.map((call) => call[3])).toEqual([true, false]);
++      const manual = diagnostic();
++      expect(manual).toMatchObject({ trigger: "manual", phase: "empty", waitMs: null });
++      expect(manual.request).not.toBe(queued.request);
++      expect(ipc.lspInlineCompletion).toHaveBeenCalledExactlyOnceWith(manual.request, 3, expect.any(Object), false);
+     } finally {
+       vi.useRealTimers();
+     }
+   });
+ 
++  it("records a filtered edit without invoking the backend or inheriting an earlier request", async () => {
++    const view = editor("let x = ");
++    expect(await suggest(view, item("foo()"))).toBe(true);
++    const shown = diagnostic();
++    dismissInline(view);
++    useProject.setState({ settings: { editor: { inlineCompletion: { disabledLanguages: ["rust"] } } } as never });
++    view.dispatch({ changes: { from: 8, insert: "x" }, userEvent: "input.type" });
++    expect(diagnostic()).toMatchObject({ trigger: "edit", phase: "disabled", waitMs: null });
++    expect(diagnostic().request).not.toBe(shown.request);
++    expect(ipc.lspInlineCompletion).toHaveBeenCalledOnce();
++  });
++
++  it("ignores late results and keeps only the latest request and its displayed ghost", async () => {
++    const view = editor("let x = ");
++    let release!: (items: { status: "ok"; data: InlineCompletionItem[] }) => void;
++    ipc.lspInlineCompletion.mockReturnValueOnce(
++      new Promise((resolve) => {
++        release = resolve;
++      }),
++    );
++    const old = requestInline(view, false);
++    await vi.waitFor(() => expect(ipc.lspInlineCompletion).toHaveBeenCalledOnce());
++    const previous = diagnostic();
++    expect(previous.phase).toBe("requesting");
++    ipc.lspInlineCompletion.mockResolvedValueOnce({ status: "ok", data: [item("newest()")] });
++    expect(await requestInline(view, false)).toBe(true);
++    const newest = diagnostic();
++    expect(newest.request).not.toBe(previous.request);
++    expect(newest.phase).toBe("shown");
++    expect(ipc.cancelRequest).toHaveBeenCalledWith(previous.request);
++    release({ status: "ok", data: [item("obsolete()")] });
++    expect(await old).toBe(false);
++    expect(diagnostic()).toEqual(newest);
++    expect(ghostDom(view)).toBe("newest()");
++  });
++
++  it("passes diagnostics through both status entries while preserving old and unrelated buttons", async () => {
++    const view = editor("let x = ");
++    expect(await suggest(view, item("foo()"))).toBe(true);
++    const backend = pluginsBackend();
++    const button = { kind: "button", id: "status-with-inline-diagnostics" } as const;
++    await backend.runCommand(relay, "status", null, null, []);
++    await backend.viewEvent(relay, "settings", button, null);
++    await backend.viewEvent(relay, "settings", { kind: "button", id: "status" }, null);
++    await backend.viewEvent("other.plugin", "settings", button, null);
++    const arg = JSON.stringify({ inlineCompletion: diagnostic() });
++    expect(ipc.pluginRunCommand.mock.calls[0]?.[2]).toBe(arg);
++    expect(ipc.pluginViewEvent.mock.calls.map((call) => call[2])).toEqual([
++      { kind: "field", key: "openidea.inlineCompletion.status", value: arg },
++      { kind: "button", id: "status" },
++      button,
++    ]);
++  });
++
+   it("shows the server's suggestion as ghost text at the caret", async () => {
+     const view = editor("let x = fo");
+     expect(
+@@ -207,6 +303,39 @@ describe("inline completion without a provider", () => {
+     ipc.lspInlineCompletion.mockReset();
+   });
+ 
++  it("shows an empty-result hint for the actual Windows Alt+\\ shortcut", async () => {
++    const { setContext } = await import("@/platform/context");
++    const { installKeyboardDispatcher } = await import("@/platform/keymap");
++    const { useEditorRegistry } = await import("@/editor/api");
++    const view = editor("let x = ");
++    useEditorRegistry.setState({ active: { view, ctx: view.state.facet(lspDoc)! } as never });
++    const os = usePlatform.getState().os;
++    usePlatform.setState({ os: "windows" });
++    setContext("editorTextFocus", true);
++    const off = registerInlineCompletionActions();
++    const uninstall = installKeyboardDispatcher(window);
++    ipc.lspInlineCompletion.mockResolvedValueOnce({ status: "ok", data: [] });
++    try {
++      const key = new KeyboardEvent("keydown", {
++        key: "\\",
++        code: "Backslash",
++        altKey: true,
++        bubbles: true,
++        cancelable: true,
++      });
++      view.contentDOM.dispatchEvent(key);
++      expect(key.defaultPrevented).toBe(true);
++      await vi.waitFor(() => expect(hintText()).toBe("No inline suggestions"));
++      expect(diagnostic()).toMatchObject({ trigger: "manual", phase: "empty", waitMs: null });
++      expect(view.state.doc.toString()).toBe("let x = ");
++    } finally {
++      uninstall();
++      off();
++      setContext("editorTextFocus", false);
++      usePlatform.setState({ os });
++    }
++  });
++
+   it("inserts } from the trigger shortcut and stays silent when no provider supports it", async () => {
+     const view = editor('x = "test{');
+     ipc.lspInlineCompletion.mockResolvedValue(unavailable("basedpyright, pylsp doesn't support inline completion"));
+diff --git a/src/editor/lsp/inlineCompletion.ts b/src/editor/lsp/inlineCompletion.ts
+index 713dff3..ec0f88e 100644
+--- a/src/editor/lsp/inlineCompletion.ts
++++ b/src/editor/lsp/inlineCompletion.ts
+@@ -7,24 +7,38 @@
+  * goes on; only servers advertising `inlineCompletionProvider` are asked.
+  */
+ import { completionStatus } from "@codemirror/autocomplete";
+-import { EditorSelection, StateEffect, StateField, Transaction, type EditorState, type Extension } from "@codemirror/state";
++import {
++  EditorSelection,
++  StateEffect,
++  StateField,
++  Transaction,
++  type EditorState,
++  type Extension,
++} from "@codemirror/state";
+ import { Decoration, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
+ import { registerActions, type Action, type ActionContext } from "@/platform/actions";
+ import { setContext } from "@/platform/context";
+ import { editorPrefs } from "@/platform/editorSettings";
++import {
++  beginInline,
++  isLatestInline,
++  updateInline,
++  type InlinePhase,
++  type InlineTrigger,
++} from "@/platform/inlineCompletionDiagnostics";
+ import {
+   call,
+   commands,
+   isCancelled,
+   isTauri,
+-  nextRequestId,
+   type Command,
+   type InlineCompletionItem,
+   type RequestId,
+   unavailableText,
+ } from "@/platform/ipc";
+ import { activeEditor, focusedCellEditor } from "@/editor/api";
+-import { bindingsFor, registerKeyClaim } from "@/platform/keymap";
++import { bindingsFor, isMacHost, registerKeyClaim } from "@/platform/keymap";
++import { hasInvokeRoute } from "@/platform/tauriCore";
+ import { docOf, isUnavailable, lspRequest } from "./lsp";
+ import { offsetToPos, rangeToOffsets } from "./positions";
+ import { showHint } from "./hint";
+@@ -148,40 +162,80 @@ function enabledFor(language: string): boolean {
+ 
+ const backoff = featureBackoff(BACKOFF_MS);
+ let focused: EditorView | null = null;
+-let inflight: RequestId | null = null;
++let inflight: { id: RequestId; view: EditorView } | null = null;
+ 
+-function cancelInflight() {
+-  if (inflight !== null && isTauri()) void commands.cancelRequest(inflight);
++function cancelInflight(view?: EditorView) {
++  if (!inflight || (view && inflight.view !== view)) return;
++  const { id } = inflight;
+   inflight = null;
++  updateInline(id, "cancelled");
++  if (isTauri() || hasInvokeRoute()) void commands.cancelRequest(id).catch(() => {});
++}
++
++function blocked(view: EditorView, doc: ReturnType<typeof docOf>): InlinePhase | undefined {
++  if (!doc) return "noDocument";
++  if (!enabledFor(doc.language)) return "disabled";
++  if (!isTauri() && !hasInvokeRoute()) return "noBackend";
++  if (view.state.readOnly) return "readOnly";
++  const sel = view.state.selection;
++  if (sel.ranges.length !== 1 || !sel.main.empty) return "selection";
++  return undefined;
+ }
+ 
+ /** Asks the servers for suggestions at the caret and shows them; false when there are none. */
+-export async function requestInline(view: EditorView, automatic: boolean): Promise<boolean> {
++export async function requestInline(
++  view: EditorView,
++  automatic: boolean,
++  id = beginInline(automatic ? "edit" : "manual"),
++): Promise<boolean> {
++  if (!automatic) view.plugin(inlinePlugin)?.cancelPending();
++  cancelInflight();
+   const doc = docOf(view);
++  const reason = blocked(view, doc);
++  if (reason || !doc) {
++    updateInline(id, reason ?? "noDocument");
++    return false;
++  }
++  if (automatic && backoff.active(doc.doc)) {
++    updateInline(id, "backoff");
++    return false;
++  }
++  inflight = { id, view };
+   const state = view.state;
+   const sel = state.selection;
+-  if (!doc || sel.ranges.length !== 1 || !sel.main.empty || view.state.readOnly) return false;
+-  if (automatic && backoff.active(doc.doc)) return false;
+-  if (!automatic) view.plugin(inlinePlugin)?.cancelPending();
+-  cancelInflight();
+-  const id = (inflight = nextRequestId());
+   const caret = sel.main.head;
++  const wanted = () => inflight?.id === id && isLatestInline(id);
+   try {
+     const items = await lspRequest(
+       () => commands.lspInlineCompletion(id, doc.doc, offsetToPos(state.doc, caret), automatic),
+-      () => inflight === id,
++      wanted,
+     );
+-    if ((automatic && !view.hasFocus) || view.state.doc !== state.doc || !view.state.selection.eq(sel)) return false;
+-    const suggestions = toSuggestions(view.state, caret, items);
++    if (!wanted()) return false;
++    if (view.state.doc !== state.doc || !view.state.selection.eq(sel)) {
++      updateInline(id, "stale");
++      return false;
++    }
++    if (automatic && !view.hasFocus) {
++      updateInline(id, "notFocused");
++      return false;
++    }
++    if (automatic && completionStatus(view.state) === "active") {
++      updateInline(id, "completionActive");
++      return false;
++    }
++    const suggestions = toSuggestions(view.state, caret, items).filter((s) => ghostText(view.state, s));
+     view.dispatch({ effects: setGhost.of(suggestions.length ? { items: suggestions, index: 0, caret } : null) });
++    updateInline(id, suggestions.length ? "shown" : items.length ? "inapplicable" : "empty");
+     return suggestions.length > 0;
+   } catch (e) {
++    if (!wanted()) return false;
++    updateInline(id, isCancelled(e) ? "cancelled" : isUnavailable(e) ? "unavailable" : "error");
+     if (isUnavailable(e)) backoff.mark(doc.doc);
+     else if (!isCancelled(e)) console.debug("[lsp] inline completion", e);
+     if (!automatic && !isCancelled(e)) throw e;
+     return false;
+   } finally {
+-    if (inflight === id) inflight = null;
++    if (inflight?.id === id) inflight = null;
+   }
+ }
+ 
+@@ -190,32 +244,43 @@ function publish(view: EditorView) {
+   if (focused === view) setContext(CONTEXT_KEY, view.hasFocus && !!view.state.field(ghostField, false));
+ }
+ 
+-const typedChange = (u: ViewUpdate) =>
+-  u.transactions.some((tr) => {
+-    if (tr.isUserEvent("input.type") || tr.isUserEvent("delete")) return true;
++function editTrigger(u: ViewUpdate): InlineTrigger | undefined {
++  let typed = false;
++  for (const tr of u.transactions) {
++    typed ||= tr.isUserEvent("input.type") || tr.isUserEvent("delete");
+     // Enter, including newline-and-indent between matching delimiters.
+-    if (tr.annotation(Transaction.userEvent) !== "input") return false;
++    if (tr.annotation(Transaction.userEvent) !== "input") continue;
+     let enter = false;
+     tr.changes.iterChanges((_from, _to, _start, _end, inserted) => {
+       if (inserted.lines >= 2 && inserted.lines <= 3 && /^(?:\n[ \t]*){1,2}$/.test(inserted.toString())) enter = true;
+     });
+-    return enter;
+-  });
++    if (enter) return "enter";
++  }
++  return typed ? "edit" : undefined;
++}
+ 
+ const inlinePlugin = ViewPlugin.fromClass(
+   class {
+-    private timer: ReturnType<typeof setTimeout> | undefined;
++    private pending?: { timer: ReturnType<typeof setTimeout>; id: RequestId; since: number };
+     constructor(private view: EditorView) {}
+-    cancelPending() {
+-      clearTimeout(this.timer);
++    cancelPending(phase: InlinePhase = "cancelled") {
++      if (!this.pending) return;
++      const { timer, id, since } = this.pending;
++      clearTimeout(timer);
++      this.pending = undefined;
++      updateInline(id, phase, Math.round(performance.now() - since));
+     }
+     update(u: ViewUpdate) {
+-      if (u.focusChanged && !this.view.hasFocus) this.cancelPending();
++      if (u.focusChanged && !this.view.hasFocus) {
++        this.cancelPending("notFocused");
++        cancelInflight(this.view);
++      }
+       if (u.docChanged || u.selectionSet) {
+-        clearTimeout(this.timer);
+-        cancelInflight();
++        this.cancelPending();
++        cancelInflight(this.view);
+       }
+-      if (u.docChanged && typedChange(u) && !u.state.field(ghostField)) this.schedule();
++      const trigger = u.docChanged ? editTrigger(u) : undefined;
++      if (trigger) this.schedule(trigger);
+       if (
+         u.focusChanged ||
+         u.docChanged ||
+@@ -229,19 +294,37 @@ const inlinePlugin = ViewPlugin.fromClass(
+         publish(u.view);
+       }
+     }
+-    schedule() {
+-      const doc = docOf(this.view);
+-      if (!doc || !enabledFor(doc.language) || !isTauri()) return;
++    schedule(trigger: InlineTrigger) {
++      if (!this.view.hasFocus) return;
++      const id = beginInline(trigger);
++      const reason =
++        blocked(this.view, docOf(this.view)) ?? (this.view.state.field(ghostField) ? "existingGhost" : undefined);
++      if (reason) {
++        updateInline(id, reason);
++        return;
++      }
+       const p = editorPrefs().inlineCompletion;
+-      this.timer = setTimeout(
++      const since = performance.now();
++      updateInline(id, "queued");
++      const timer = setTimeout(
+         () => {
+-          if (this.view.hasFocus && completionStatus(this.view.state) !== "active") void requestInline(this.view, true);
++          this.pending = undefined;
++          if (!isLatestInline(id)) return;
++          const waitMs = Math.round(performance.now() - since);
++          if (!this.view.hasFocus) updateInline(id, "notFocused", waitMs);
++          else if (completionStatus(this.view.state) === "active") updateInline(id, "completionActive", waitMs);
++          else {
++            updateInline(id, "requesting", waitMs);
++            void requestInline(this.view, true, id);
++          }
+         },
+         p.onlyOnPause ? p.pauseMs : TYPING_DELAY,
+       );
++      this.pending = { timer, id, since };
+     }
+     destroy() {
+-      clearTimeout(this.timer);
++      this.cancelPending();
++      cancelInflight(this.view);
+       if (focused === this.view) {
+         focused = null;
+         setContext(CONTEXT_KEY, false);
+@@ -339,7 +422,7 @@ export function registerInlineCompletionActions(): () => void {
+   // After an unsupported result, further Option+\\ / Alt+\\ typography (e.g. `}`
+   // on some layouts) is left to the editor instead of being consumed again.
+   const unclaim = registerKeyClaim((e, stroke) => {
+-    if (e.key.length !== 1 || e.metaKey || e.ctrlKey) return false;
++    if (!isMacHost() || e.key.length !== 1 || e.metaKey || e.ctrlKey) return false;
+     if (!bindingsFor("editor.inlineCompletion.trigger").includes(stroke)) return false;
+     return shouldYieldTypedTrigger();
+   });
+@@ -350,24 +433,34 @@ export function registerInlineCompletionActions(): () => void {
+       category: "Code",
+       when: "editorTextFocus",
+       keywords: ["ghost text", "inline suggestion"],
+-      run: onView(async (v, c) => {
+-        const typedKey = typedKeyOf(c?.arg);
+-        const doc = docOf(v);
+-        if (!doc || !enabledFor(doc.language)) {
+-          if (typedKey) typeCharacter(v, typedKey);
+-          else showHint(v, "Inline completion is off for this language");
++      run: async (c) => {
++        const id = beginInline("manual");
++        const v = focusedCellEditor() ?? activeEditor()?.view;
++        if (!v) {
++          updateInline(id, "noDocument");
+           return;
+         }
++        const typedKey = typedKeyOf(c.arg);
++        const reason = blocked(v, docOf(v));
+         try {
+-          if (!(await requestInline(v, false)) && !typedKey) showHint(v, "No inline suggestions");
++          if (!(await requestInline(v, false, id)) && isLatestInline(id)) {
++            if (typedKey && (reason === "disabled" || reason === "noDocument")) typeCharacter(v, typedKey);
++            else if (!typedKey) {
++              showHint(
++                v,
++                reason === "disabled" ? "Inline completion is off for this language" : "No inline suggestions",
++              );
++            }
++          }
+         } catch (e) {
++          if (!isLatestInline(id)) return;
+           if (isUnavailable(e) && typedKey) {
+             typeCharacter(v, typedKey);
+             return;
+           }
+           showHint(v, isUnavailable(e) ? unavailableText(e) : String(e));
+         }
+-      }),
++      },
+     },
+     shown("editor.inlineCompletion.accept", "Insert Inline Proposal", (v) => acceptInline(v)),
+     shown("editor.inlineCompletion.acceptWord", "Insert Inline Proposal: Next Word", (v) => acceptInline(v, true)),
+diff --git a/src/features/plugins/backend.ts b/src/features/plugins/backend.ts
+index 5420de4..aeed2a2 100644
+--- a/src/features/plugins/backend.ts
++++ b/src/features/plugins/backend.ts
+@@ -44,6 +44,7 @@ import type {
+ import { toBase64 } from "@/platform/base64";
+ import { choosePath } from "@/platform/choosePath";
+ import { tx } from "@/platform/i18n";
++import { inlineStatusArgument } from "@/platform/inlineCompletionDiagnostics";
+ import { useRemote } from "@/platform/remote";
+ import { call, commands, IpcError, isCancelled, isTauri, nextRequestId } from "@/platform/ipc";
+ import type { GitActionContext } from "@/workbench/gitActions";
+@@ -301,7 +302,7 @@ export const tauriPluginsBackend: PluginsBackend = {
+         commands.pluginRunCommand(
+           pluginId,
+           commandId,
+-          arg,
++          arg ?? inlineStatusArgument(pluginId, commandId),
+           editor,
+           paths,
+           settingsScope ?? null,
+@@ -397,7 +398,14 @@ export const tauriPluginsBackend: PluginsBackend = {
+   renderView: (pluginId, view, viewport, doc) =>
+     call(commands.pluginViewRender(pluginId, view, viewport, doc, doc == null ? editorContext() : null)),
+   viewEvent: async (pluginId, view, event, doc, editor) => {
+-    await call(commands.pluginViewEvent(pluginId, view, event, doc, doc == null ? (editor ?? editorContext()) : null));
++    const diagnostic =
++      view === "settings" && event.kind === "button" && event.id === "status-with-inline-diagnostics"
++        ? inlineStatusArgument(pluginId, "status")
++        : null;
++    const action: ViewEvent = diagnostic
++      ? { kind: "field", key: "openidea.inlineCompletion.status", value: diagnostic }
++      : event;
++    await call(commands.pluginViewEvent(pluginId, view, action, doc, doc == null ? (editor ?? editorContext()) : null));
+   },
+   serviceDetail: (pluginId, view, key) => call(commands.pluginServiceDetail(pluginId, view, key)),
+   runTargets: () => call(commands.pluginRunTargets()),
+diff --git a/src/platform/inlineCompletionDiagnostics.ts b/src/platform/inlineCompletionDiagnostics.ts
+new file mode 100644
+index 0000000..234e9fa
+--- /dev/null
++++ b/src/platform/inlineCompletionDiagnostics.ts
+@@ -0,0 +1,56 @@
++import { windowLabel } from "./auxWindow";
++import { nextRequestId, type RequestId } from "./ipc";
++
++export type InlineTrigger = "enter" | "edit" | "manual";
++export type InlinePhase =
++  | "queued"
++  | "requesting"
++  | "shown"
++  | "empty"
++  | "inapplicable"
++  | "disabled"
++  | "noDocument"
++  | "noBackend"
++  | "selection"
++  | "readOnly"
++  | "backoff"
++  | "notFocused"
++  | "completionActive"
++  | "existingGhost"
++  | "cancelled"
++  | "stale"
++  | "unavailable"
++  | "error";
++
++interface InlineDiagnostic {
++  window: string;
++  request: RequestId;
++  trigger: InlineTrigger;
++  phase: InlinePhase;
++  waitMs: number | null;
++}
++
++let latest: InlineDiagnostic | undefined;
++
++export function beginInline(trigger: InlineTrigger): RequestId {
++  const request = nextRequestId();
++  latest = { window: windowLabel(), request, trigger, phase: "requesting", waitMs: null };
++  return request;
++}
++
++export function isLatestInline(request: RequestId): boolean {
++  return latest?.request === request;
++}
++
++export function updateInline(request: RequestId, phase: InlinePhase, waitMs?: number) {
++  if (latest?.request === request) {
++    latest.phase = phase;
++    if (waitMs !== undefined) latest.waitMs = waitMs;
++  }
++}
++
++export function inlineStatusArgument(plugin: string, command: string): string | null {
++  return plugin === "localdev.relay-completion" && command === "status" && latest
++    ? JSON.stringify({ inlineCompletion: latest })
++    : null;
++}
