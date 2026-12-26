@@ -143,6 +143,8 @@ impl AiCompletion {
         with_notice(
             View::new(Body::Form(fields))
                 .button(button("generate", "Generate fix", "生成修复"))
+                .button(button("next-edit", "Suggest next edit", "下一处修改建议"))
+                .button(button("jump", "Go to change", "跳转到此处").enabled(preview.is_some()))
                 .button(button("apply", "Apply changes", "应用修改").enabled(preview.is_some()))
                 .button(button("discard", "Discard", "放弃修改").enabled(preview.is_some())),
             &self.sidebar.preview_notice,
@@ -186,7 +188,11 @@ impl AiCompletion {
             } else {
                 button("toggle", "Enable", "启用")
             })
-            .button(button("status", "Show status", "查看状态"));
+            .button(button(
+                "status-with-inline-diagnostics",
+                "Show status",
+                "查看状态",
+            ));
         if cfg.backend == Backend::Custom
             && host::secret_is_set("custom-api-key")
             && let Ok(endpoint) = backend::custom_key_endpoint(&cfg)
@@ -235,6 +241,7 @@ impl AiCompletion {
                     "请手动打开「设置 → 插件 → OpenIDEA CodeRelay」。{error}"
                 ))
             }),
+            "status-with-inline-diagnostics" => self.run_command("status", ctx, None),
             "select-model" | "test" | "toggle" | "setup" | "status" => {
                 self.run_command(id, ctx, None)
             }
@@ -308,6 +315,23 @@ impl Views for AiCompletion {
                 self.sidebar.question.clear();
                 self.sidebar.ask_notice = None;
             }
+            ("preview", ViewEvent::Button(id)) if id == "next-edit" => {
+                self.sidebar.preview_notice = match self.sidebar_next_edit(ctx) {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        Some(tr("No follow-up edit found.", "没有找到需要跟进的修改。").into())
+                    }
+                    Err(error) => Some(error.to_string()),
+                };
+            }
+            ("preview", ViewEvent::Button(id)) if id == "jump" => {
+                if let Some(preview) = &self.sidebar_actions.preview {
+                    self.sidebar.preview_notice =
+                        host::open_editor(&preview.path, Some(preview.target_range()))
+                            .err()
+                            .map(|e| e.to_string());
+                }
+            }
             ("preview", ViewEvent::Button(id)) if id == "generate" => {
                 self.sidebar_actions.preview = None;
                 self.sidebar.preview_notice =
@@ -330,6 +354,14 @@ impl Views for AiCompletion {
                 self.sidebar.settings_notice = self
                     .sidebar_settings_action("open-settings", ctx)
                     .unwrap_or_else(|err| Some(err.to_string()));
+            }
+            ("settings", ViewEvent::Field(key, payload))
+                if key == crate::inline_diagnostic::STATUS_FIELD =>
+            {
+                self.sidebar.show_completion_sources = false;
+                self.sidebar.settings_notice = self
+                    .run_command("status", ctx, Some(&payload))
+                    .unwrap_or_else(|error| Some(error.to_string()));
             }
             ("settings", ViewEvent::Button(id)) => {
                 self.sidebar.show_completion_sources = id == "completion-sources";

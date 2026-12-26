@@ -28,6 +28,7 @@ macro_rules! tr_format {
 mod backend;
 mod config;
 mod errors;
+mod inline_diagnostic;
 mod postprocess;
 mod problems;
 mod prompt;
@@ -63,12 +64,16 @@ enum CompletionResponse {
     Failed(Failure),
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 enum CompletionOutcome {
     #[default]
     Pending,
-    Skipped,
+    Skipped(prompt::SkipReason),
+    Disabled,
+    RetryCooldown,
     Suggestion,
+    CachedSuggestion,
+    CachedEmpty,
     Empty,
     Cancelled,
     RateLimited,
@@ -78,16 +83,38 @@ enum CompletionOutcome {
 }
 
 impl CompletionOutcome {
-    fn label(self) -> &'static str {
+    fn label(&self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Pending => tr(
                 "Waiting for the editor to request completion",
                 "等待编辑器触发补全",
             ),
-            Self::Skipped => tr(
-                "Skipped by trigger, language, or file rules",
-                "未发请求（触发条件、语言或文件规则）",
+            Self::Disabled => tr("CodeRelay is disabled", "CodeRelay 已停用"),
+            Self::RetryCooldown => tr(
+                "Waiting to retry after a service error",
+                "服务出错，正在等待重试",
             ),
+            Self::Skipped(reason) => match reason {
+                prompt::SkipReason::FileRule(rule) => {
+                    return tr_format!("File excluded by {rule}", "文件被 {rule} 规则跳过").into();
+                }
+                prompt::SkipReason::Language => {
+                    tr("Language excluded by settings", "当前语言不在启用列表中")
+                }
+                prompt::SkipReason::Size => {
+                    tr("File exceeds 1,500,000 bytes", "文件超过 1,500,000 字节")
+                }
+                prompt::SkipReason::Position => tr("Caret position is invalid", "光标位置无效"),
+                prompt::SkipReason::Trigger => tr(
+                    "Skipped by trigger at this position",
+                    "光标位置不符合触发条件",
+                ),
+                prompt::SkipReason::InsideWord => {
+                    tr("Skipped by trigger inside a word", "光标位于单词中间")
+                }
+            },
+            Self::CachedSuggestion => tr("Suggestion from cache", "已从缓存返回补全建议"),
+            Self::CachedEmpty => tr("No suggestion (cached)", "无可用建议（命中缓存）"),
             Self::Suggestion => tr("Suggestion returned", "已返回补全建议"),
             Self::Empty => tr(
                 "Model returned no usable suggestion",
@@ -101,6 +128,7 @@ impl CompletionOutcome {
             Self::TimedOut => tr("Timed out", "请求超时"),
             Self::Failed => tr("Request failed", "请求失败"),
         }
+        .into()
     }
 }
 
@@ -128,6 +156,7 @@ pub struct AiCompletion {
     last_test: Option<String>,
     last_completion: CompletionOutcome,
     last_request_ms: Option<u128>,
+    last_request_key: Option<inline_diagnostic::RequestKey>,
     chat_route_until: Option<Instant>,
 }
 
@@ -244,6 +273,7 @@ impl AiCompletion {
         self.last_test = None;
         self.last_completion = CompletionOutcome::Pending;
         self.last_request_ms = None;
+        self.last_request_key = None;
         self.chat_route_until = None;
     }
 
@@ -296,6 +326,7 @@ impl AiCompletion {
             .chat_route_until
             .is_some_and(|until| Instant::now() < until);
         let mut received_response = false;
+        let mut request_started = None;
         let sent = send(
             cfg,
             prefer_chat,
@@ -312,11 +343,17 @@ impl AiCompletion {
                 })
             },
             |request| {
+                if inline {
+                    request_started.get_or_insert_with(Instant::now);
+                }
                 let result = fetch(cfg, request);
                 received_response |= result.is_ok();
                 result
             },
         );
+        if inline {
+            self.last_request_ms = request_started.map(|at| at.elapsed().as_millis());
+        }
         // A response (including HTTP errors) confirms dispatch. Host errors can occur
         // before any bytes leave the IDE, e.g. when network permission is denied.
         if inline && received_response {
@@ -377,7 +414,7 @@ impl AiCompletion {
     }
 
     fn record_completion(&mut self, outcome: CompletionOutcome, cfg: &Config) {
-        if self.last_completion != outcome {
+        if self.last_request_ms.take().is_some() || self.last_completion != outcome {
             self.last_completion = outcome;
             self.refresh_status_with(cfg);
         }
@@ -445,8 +482,12 @@ impl AiCompletion {
             )
         } else {
             let label = match self.last_completion {
-                CompletionOutcome::Suggestion => tr("ready", "建议就绪"),
-                CompletionOutcome::Empty => tr("no suggestion", "无建议"),
+                CompletionOutcome::Suggestion | CompletionOutcome::CachedSuggestion => {
+                    tr("ready", "建议就绪")
+                }
+                CompletionOutcome::Empty | CompletionOutcome::CachedEmpty => {
+                    tr("no suggestion", "无建议")
+                }
                 CompletionOutcome::Cancelled => tr("cancelled", "已取消"),
                 _ => "",
             };
@@ -727,7 +768,43 @@ impl AiCompletion {
         Ok(None)
     }
 
+    #[cfg(test)]
     fn status_text(&self, cfg: &Config) -> String {
+        self.status_text_with_editor(cfg, None)
+    }
+
+    fn status_text_with_editor(
+        &self,
+        cfg: &Config,
+        editor: Option<&inline_diagnostic::EditorDiagnostic>,
+    ) -> String {
+        let diagnostic = match editor {
+            Some(editor) if self.last_request_key.as_ref() == Some(&editor.key) => {
+                format!(
+                    "{}
+{}",
+                    editor.label(),
+                    self.diagnostic_text(cfg)
+                )
+            }
+            Some(editor) => {
+                let previous = self.diagnostic_text(cfg);
+                let current = editor.label();
+                tr_format!(
+                    "{current}
+No matching CodeRelay invocation recorded.
+
+Earlier CodeRelay status
+{previous}",
+                    "{current}
+尚无与本次触发匹配的 CodeRelay 调用记录。
+
+先前的 CodeRelay 状态
+{previous}"
+                )
+            }
+            None => self.diagnostic_text(cfg),
+        };
         if zh() {
             return format!(
                 "启用状态：{}\n服务类型：{}\n服务地址：{}\n模型：{}\n接口类型：{}\n超时：{} 毫秒{}\n\n{}",
@@ -745,7 +822,7 @@ impl AiCompletion {
                     .as_ref()
                     .map(|error| format!("\n最近错误：{error}"))
                     .unwrap_or_default(),
-                self.diagnostic_text(cfg),
+                diagnostic,
             );
         }
         let trigger = match cfg.trigger {
@@ -777,7 +854,7 @@ impl AiCompletion {
         if let Some(error) = &self.last_error {
             lines.push(format!("Last error: {error}"));
         }
-        lines.push(self.diagnostic_text(cfg));
+        lines.push(diagnostic);
         lines.join("\n")
     }
 }
@@ -872,6 +949,9 @@ impl Providers for AiCompletion {
     }
 
     fn inline_completion(&mut self, doc: &Document, at: Position) -> Option<InlineSuggestion> {
+        self.last_request_key = host::setting(inline_diagnostic::REQUEST_SETTING)
+            .as_deref()
+            .and_then(inline_diagnostic::RequestKey::parse);
         if !self.logged_call {
             self.logged_call = true;
             host::log(
@@ -884,6 +964,7 @@ impl Providers for AiCompletion {
         }
         let cfg = self.config();
         if !cfg.enabled {
+            self.record_completion(CompletionOutcome::Disabled, &cfg);
             return None;
         }
         if self.rate_limit_remaining(&cfg).is_some() {
@@ -891,21 +972,23 @@ impl Providers for AiCompletion {
             return None;
         }
         if self.retry_after.is_some_and(|at| Instant::now() < at) {
+            self.record_completion(CompletionOutcome::RetryCooldown, &cfg);
             return None;
         }
-        let Some(mut prompt) = prompt::build(doc, at, &cfg) else {
-            if !self.logged_skip {
-                self.logged_skip = true;
-                host::log(
-                    LogLevel::Info,
-                    &format!(
-                        "OpenIDEA CodeRelay: no request for {}:{}.{} (trigger, language or skip rule)",
-                        doc.path, at.line, at.character
-                    ),
-                );
+        let mut prompt = match prompt::build(doc, at, &cfg) {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                let outcome = CompletionOutcome::Skipped(reason);
+                if !self.logged_skip {
+                    self.logged_skip = true;
+                    host::log(
+                        LogLevel::Info,
+                        &format!("OpenIDEA CodeRelay: {}", outcome.label()),
+                    );
+                }
+                self.record_completion(outcome, &cfg);
+                return None;
             }
-            self.record_completion(CompletionOutcome::Skipped, &cfg);
-            return None;
         };
         prompt.related_snippets = self.related.snippets(doc, at, &cfg);
         let key = context_key(&cfg, &prompt);
@@ -915,9 +998,9 @@ impl Providers for AiCompletion {
         {
             let cached = entry.text.clone();
             let outcome = if cached.is_some() {
-                CompletionOutcome::Suggestion
+                CompletionOutcome::CachedSuggestion
             } else {
-                CompletionOutcome::Empty
+                CompletionOutcome::CachedEmpty
             };
             self.record_completion(outcome, &cfg);
             return cached.map(|insert_text| InlineSuggestion {
@@ -926,9 +1009,7 @@ impl Providers for AiCompletion {
             });
         }
 
-        let started = Instant::now();
         let result = self.send(&cfg, &prompt, true);
-        self.last_request_ms = result.as_ref().ok().map(|_| started.elapsed().as_millis());
         match result {
             Ok(CompletionResponse::Text(raw)) => {
                 let text = raw.and_then(|raw| postprocess::clean(&raw, &prompt, cfg.max_lines));
@@ -1022,6 +1103,7 @@ impl Plugin for AiCompletion {
             self.refresh_status();
         }
         let cfg = self.config();
+        self.track_recent_change(events, ctx, &cfg);
         self.related
             .handle_events(events, ctx, &cfg, self.related_events);
         if cfg.enabled
@@ -1115,6 +1197,8 @@ impl Plugin for AiCompletion {
                 self.cached = None;
                 self.retry_after = None;
                 self.last_completion = CompletionOutcome::Pending;
+                self.last_request_ms = None;
+                self.last_request_key = None;
                 self.refresh_status();
                 host::notify(NotificationLevel::Info, "OpenIDEA CodeRelay", message);
                 Ok(Some(message.to_owned()))
@@ -1131,7 +1215,8 @@ impl Plugin for AiCompletion {
             }
             "status" => {
                 let cfg = self.config();
-                let message = self.status_text(&cfg);
+                let editor = arg.and_then(inline_diagnostic::EditorDiagnostic::parse);
+                let message = self.status_text_with_editor(&cfg, editor.as_ref());
                 self.notify_output(NotificationLevel::Info, &message);
                 Ok(Some(message))
             }
@@ -2166,6 +2251,38 @@ mod tests {
     }
 
     #[test]
+    fn editor_status_matches_both_window_and_request_and_handles_legacy_hosts() {
+        let host = host(&["events", "net:localhost"]);
+        host.set_locale("en-US");
+        let mut plugin = AiCompletion::default();
+        host.set_setting(
+            inline_diagnostic::REQUEST_SETTING,
+            r#"{"window":"a","request":7}"#,
+        );
+        plugin.inline_completion(&doc("let x = y"), Position::new(0, 5));
+        let status = |plugin: &mut AiCompletion, window: &str, request: u64| {
+            let arg = serde_json::json!({"inlineCompletion": {
+                "window": window, "request": request, "trigger": "enter", "phase": "empty", "waitMs": 500
+            }}).to_string();
+            plugin
+                .run_command("status", &host.invocation(), Some(&arg))
+                .unwrap()
+                .unwrap()
+        };
+        let matched = status(&mut plugin, "a", 7);
+        assert!(matched.contains("Editor: Enter"));
+        assert!(matched.contains("wait: 500 ms"));
+        assert!(matched.contains("Skipped by trigger"));
+        assert!(!matched.contains("No matching CodeRelay"));
+        assert!(status(&mut plugin, "b", 7).contains("No matching CodeRelay"));
+        assert!(status(&mut plugin, "a", 8).contains("No matching CodeRelay"));
+        host.set_setting(inline_diagnostic::REQUEST_SETTING, "null");
+        plugin.inline_completion(&doc("let x = y"), Position::new(0, 5));
+        assert!(status(&mut plugin, "a", 7).contains("No matching CodeRelay"));
+        assert!(!status(&mut plugin, "", 7).contains("Editor: Enter"));
+    }
+
+    #[test]
     fn completion_diagnostics_are_independent_of_connection_tests() {
         let host = host(&["events", "net:localhost"]);
         let mut plugin = AiCompletion::default();
@@ -2191,6 +2308,8 @@ mod tests {
         assert!(plugin.last_error.is_none());
         assert!(tooltip.contains("Last test: Connected"));
         assert!(tooltip.contains("Last inline completion: Timed out"));
+        assert!(tooltip.contains("Last inline request:"));
+        assert_eq!(host.requests().len(), 2);
         host.set_locale("zh-CN");
         let status = plugin
             .run_command("status", &host.invocation(), None)
@@ -2238,10 +2357,19 @@ mod tests {
     #[test]
     fn completion_diagnostics_distinguish_skipped_empty_and_suggestion() {
         let host = host(&["events", "net:localhost"]);
+        host.set_setting("skipGlobs", r#"[".env.*"]"#);
         let mut plugin = AiCompletion::default();
         plugin.refresh_status();
         let tooltip = || host.status_items()[STATUS_ID].tooltip.clone().unwrap();
         assert!(tooltip().contains("Waiting for the editor"));
+        let mut env = doc("");
+        env.path = "/project/.env.development".into();
+        assert!(
+            plugin
+                .inline_completion(&env, Position::new(0, 0))
+                .is_none()
+        );
+        assert!(tooltip().contains("File excluded by .env.*"));
         assert!(
             plugin
                 .inline_completion(&doc("let x = y"), Position::new(0, 5))
@@ -2263,6 +2391,15 @@ mod tests {
                 .is_none()
         );
         assert!(tooltip().contains("Model returned no usable suggestion"));
+        assert!(tooltip().contains("Last inline request:"));
+        assert!(
+            plugin
+                .inline_completion(&doc("let x = "), Position::new(0, 8))
+                .is_none()
+        );
+        assert!(tooltip().contains("No suggestion (cached)"));
+        assert!(!tooltip().contains("Last inline request:"));
+        assert_eq!(host.requests().len(), 1);
         assert!(
             host.status_items()[STATUS_ID]
                 .text
@@ -2282,6 +2419,14 @@ mod tests {
                 .is_some()
         );
         assert!(tooltip().contains("Suggestion returned"));
+        assert!(
+            plugin
+                .inline_completion(&doc("let y = "), Position::new(0, 8))
+                .is_some()
+        );
+        assert!(tooltip().contains("Suggestion from cache"));
+        assert!(!tooltip().contains("Last inline request:"));
+        assert_eq!(host.requests().len(), 2);
 
         host.on_fetch(|_| Err(Error::Cancelled));
         assert!(
@@ -2294,6 +2439,13 @@ mod tests {
         assert!(host.status_items()[STATUS_ID].text.ends_with("cancelled"));
         plugin.inline_completion(&doc("let n = "), Position::new(0, 8));
         assert!(host.status_items()[STATUS_ID].text.ends_with("cancelled"));
+        assert!(
+            plugin
+                .inline_completion(&env, Position::new(0, 0))
+                .is_none()
+        );
+        assert!(tooltip().contains("File excluded by .env.*"));
+        assert!(!tooltip().contains("Last inline request:"));
         assert!(host.tasks().iter().all(|task| task.ended));
         assert!(host.notifications_with_actions().is_empty());
     }

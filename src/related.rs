@@ -65,7 +65,7 @@ fn enabled(cfg: &Config) -> bool {
     cfg.enabled && cfg.related_tabs && cfg.related_files > 0 && cfg.related_chars > 0
 }
 
-fn path_key(path: &str) -> String {
+pub(crate) fn path_key(path: &str) -> String {
     let mut path = path.replace('\\', "/");
     if path.as_bytes().get(1..3) == Some(b":/") || path.starts_with("//") {
         path.make_ascii_lowercase();
@@ -336,12 +336,33 @@ impl RelatedCache {
         }
     }
 
-    pub(crate) fn snippets(
+    pub(crate) fn active_snapshot(&self) -> Option<&Document> {
+        self.files
+            .iter()
+            .find(|file| !self.ambiguous_focus && Some(&file.key) == self.active.as_ref())
+            .map(|f| &f.doc)
+    }
+
+    pub(crate) fn follow_up_documents(
         &self,
         doc: &Document,
         at: Position,
         cfg: &Config,
-    ) -> Vec<RelatedSnippet> {
+        symbols: &[&str],
+    ) -> Vec<&Document> {
+        self.ranked(doc, at, cfg, symbols)
+            .into_iter()
+            .map(|(f, _)| &f.doc)
+            .collect()
+    }
+
+    fn ranked(
+        &self,
+        doc: &Document,
+        at: Position,
+        cfg: &Config,
+        extra_symbols: &[&str],
+    ) -> Vec<(&Snapshot, usize)> {
         if self.files.is_empty() || self.ambiguous_focus || !enabled(cfg) || !eligible(doc, cfg) {
             return Vec::new();
         }
@@ -363,9 +384,10 @@ impl RelatedCache {
         let end = doc
             .text
             .floor_char_boundary((offset + 256).min(doc.text.len()));
-        let nearby: HashSet<_> = words(&doc.text[start..end])
+        let mut nearby: HashSet<_> = words(&doc.text[start..end])
             .filter(|word| identifier(word))
             .collect();
+        nearby.extend(extra_symbols.iter().copied());
         let call = doc.text[start..offset]
             .trim_end()
             .trim_end_matches('(')
@@ -419,8 +441,7 @@ impl RelatedCache {
                     imported,
                     focus.is_some_and(|word| file.symbols.contains_key(word)),
                     hits,
-                    file.path.as_str(),
-                    &file.doc.text,
+                    file,
                     focus
                         .and_then(|word| file.symbols.get(word))
                         .copied()
@@ -432,17 +453,31 @@ impl RelatedCache {
             b.0.cmp(&a.0)
                 .then(b.1.cmp(&a.1))
                 .then(b.2.cmp(&a.2))
-                .then(a.3.cmp(b.3))
+                .then(a.3.path.cmp(&b.3.path))
         });
         ranked.truncate(cfg.related_files as usize);
+        ranked
+            .into_iter()
+            .map(|(_, _, _, file, anchor)| (file, anchor))
+            .collect()
+    }
+
+    pub(crate) fn snippets(
+        &self,
+        doc: &Document,
+        at: Position,
+        cfg: &Config,
+    ) -> Vec<RelatedSnippet> {
+        let ranked = self.ranked(doc, at, cfg, &[]);
         let count = ranked.len();
         let mut budget = cfg.related_chars as usize;
         let mut result = Vec::new();
-        for (i, (_, _, _, path, source, anchor)) in ranked.into_iter().enumerate() {
+        for (i, (file, anchor)) in ranked.into_iter().enumerate() {
             if budget == 0 {
                 break;
             }
             let limit = budget.div_ceil(count - i);
+            let source = &file.doc.text;
             let earliest = source.ceil_char_boundary(anchor.saturating_sub(limit / 2));
             let start = source[earliest..anchor]
                 .rfind('\n')
@@ -450,7 +485,7 @@ impl RelatedCache {
             let text: String = source[start..].chars().take(limit).collect();
             budget -= text.chars().count();
             result.push(RelatedSnippet {
-                path: path.to_owned(),
+                path: file.path.clone(),
                 text,
             });
         }
@@ -501,12 +536,12 @@ fn module_path(active: &str, spec: &str) -> String {
     parts.join("/")
 }
 
-fn words(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
 }
 
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     s.len() >= 4
         && s.len() <= 128
         && !s.starts_with(char::is_numeric)

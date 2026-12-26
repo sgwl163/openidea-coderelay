@@ -340,11 +340,10 @@ pub fn base_url(endpoint: &str) -> &str {
 }
 
 /// Whether a file should never be sent to a model.
-pub fn should_skip(path: &str, globs: &[String]) -> bool {
+pub fn skip_rule<'a>(path: &str, globs: &'a [String]) -> Option<&'a str> {
     let path = path.replace('\\', "/");
     let name = path.rsplit('/').next().unwrap_or(&path);
-    globs.iter().any(|pattern| {
-        let pattern = pattern.trim();
+    globs.iter().map(|pattern| pattern.trim()).find(|&pattern| {
         if pattern.is_empty() {
             return false;
         }
@@ -387,6 +386,10 @@ fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn should_skip(path: &str, globs: &[String]) -> bool {
+        skip_rule(path, globs).is_some()
+    }
 
     #[test]
     fn defaults_follow_the_backend() {
