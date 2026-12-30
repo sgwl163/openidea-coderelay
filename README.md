@@ -19,7 +19,7 @@ OpenIDEA 的 AI 行内代码补全插件，支持 Ollama、OpenAI 以及兼容 O
 
 ### 安装插件
 
-从 [v0.1.7 发行页](https://github.com/sgwl163/openidea-coderelay/releases/tag/v0.1.7) 下载 `.oiplugin` 安装包。已发布的 v0.1.7 不包含下文的按地址存储修复；新密钥设置流程仅适用于当前源码构建的开发版。从旧版本升级时，可在发行页核对新签名公钥指纹。
+从 [v0.1.8 发行页](https://github.com/sgwl163/openidea-coderelay/releases/tag/v0.1.8) 下载 `.oiplugin` 安装包。v0.1.8 起，自定义 HTTPS 端点的密钥按规范化服务地址分别保存；升级后需为各自定义服务重新录入密钥。请使用最终且不重定向的 HTTPS 地址：API 1.26 宿主会处理重定向，插件不能阻止同源重定向将认证头转向其他路径。安装签名变更时，请核对发行页公布的发布者公钥。
 
 在 OpenIDEA 中打开 **设置 → 插件 → 从磁盘安装插件**，选择该文件并按提示重启或重新加载插件。安装后确认 **OpenIDEA CodeRelay** 已启用，同时打开编辑器的 **Inline Completion**。
 

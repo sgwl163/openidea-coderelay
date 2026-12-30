@@ -1,29 +1,26 @@
-# Add OpenIDEA CodeRelay 0.1.7
+# Update OpenIDEA CodeRelay listing to 0.1.8
 
 ## Summary
 
-Adds the first community-registry listing for OpenIDEA CodeRelay, an AI inline-completion and code-fix plugin for Ollama, OpenAI, and compatible endpoints.
+Updates the CodeRelay community listing with v0.1.8, which addresses the review finding about shared custom-endpoint credentials. Custom HTTPS API keys now use separate host-managed secret entries scoped to each normalized endpoint; missing keys fail closed, and legacy shared keys are neither used nor migrated. Users upgrading must re-enter keys for each custom service. An explicit no-key mode remains available for services that do not require authentication.
 
-[Source at the release tag](https://github.com/sgwl163/openidea-coderelay/tree/v0.1.7) · [GitHub release](https://github.com/sgwl163/openidea-coderelay/releases/tag/v0.1.7) · [Signed package](https://github.com/sgwl163/openidea-coderelay/releases/download/v0.1.7/localdev.relay-completion-0.1.7.oiplugin)
+[Source at the release tag](https://github.com/sgwl163/openidea-coderelay/tree/v0.1.8) · [GitHub release](https://github.com/sgwl163/openidea-coderelay/releases/tag/v0.1.8) · [Signed package](https://github.com/sgwl163/openidea-coderelay/releases/download/v0.1.8/localdev.relay-completion-0.1.8.oiplugin)
 
-## Files
+## Registry update
 
-- `publishers/localdev.toml` registers the `localdev` publisher, owner `sgwl163`, and the public signing key used for the release.
-- `plugins/localdev.relay-completion.toml` lists release `0.1.7`, its package URL, and SHA-256.
+Keep the existing v0.1.7 version entry and add v0.1.8 to `plugins/localdev.relay-completion.toml` with package SHA-256 `b3115da59bf87e663d2a41d3e4748c8e884e08b3ebc677a28ee7e940b162641f`. The publisher key is unchanged.
 
 ## Verification
 
-Downloaded the published release asset and verified its SHA-256 against the listing. Checked the `.oiplugin` with the official OpenIDEA `openidea-plugin check` CLI v0.1.63; it passed, and the CLI recognized the WASM component as plugin API 1.18.
+- `cargo fmt --all -- --check` and `cargo test --locked --quiet` pass (92 tests).
+- Built the release WebAssembly component for `wasm32-wasip2`.
+- Checked both the source directory and signed `.oiplugin` with the official OpenIDEA CLI v0.1.63. It recognized plugin API 1.26, one secret group and two secrets.
+- No live model endpoint or user-saved API credential was used for tests.
 
-The release preserves the installed plugin ID `localdev.relay-completion`. It is signed with a new publisher key because the previous private key was lost; it cannot endorse the replacement key. The public key in `publishers/localdev.toml` matches the v0.1.7 package. Users updating from an earlier signer will be asked to confirm the signer change.
+## Security and permissions
 
-## Permission notes
+Custom endpoint keys are stored by normalized HTTPS base URL; distinct gateway paths and non-default ports receive distinct entries. API 1.26 still lets the host follow same-origin redirects, and the plugin cannot disable redirects per request. Configure the final, non-redirecting HTTPS URL; key isolation across paths during same-origin redirects is not guaranteed. This limitation is documented and is the subject of upstream OpenIDEA Issue #14674.
 
-- Networking is used to contact local Ollama, the OpenAI API, or a user-configured compatible endpoint. The optional HTTP grant is for custom endpoints that do not use TLS; API keys are stored in the host keychain and used only for their intended service.
-- Editor and project read grants let the plugin match diagnostics to the current document. The editor write grant is for applying changes the user confirms in the preview. Required event and storage grants track editor and settings changes and retain local plugin preferences.
+Networking is used for local Ollama, OpenAI, or the user-configured compatible endpoint. Editor/project read grants support completion context and diagnostic matching; `editor.write` applies changes the user confirms in preview. `ide.commands` remains optional and is used only for the fixed settings action when requested by the user.
 
-Although the host classifies `ide.commands` as high risk, this release invokes only the fixed `file.settings` command when the user clicks **Open settings** in the plugin sidebar. It does not use this capability to launch programs or run other IDE commands. Without this optional capability, the user can still use completion and code fixes and can open the plugin settings manually from **Settings → Plugins → OpenIDEA CodeRelay**.
-
-Please confirm that `localdev` is an acceptable publisher prefix for this community listing. If the prefix needs to change, the plugin ID, package signature, and release asset will need to be updated together.
-
-🤖 Generated with [BaoCode](https://baocode.dev)
+The package retains plugin ID `localdev.relay-completion` and is signed by the same `localdev` key registered in `publishers/localdev.toml`.

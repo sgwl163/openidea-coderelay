@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.8 (candidate)
+
+- Store custom HTTPS API keys in separate host-managed entries scoped to each
+  normalized endpoint. Missing endpoint keys fail closed; legacy shared keys are
+  not migrated or used. Re-enter keys for each custom service.
+- Add an explicit no-key mode for custom services that do not require
+  authentication.
+- Require OpenIDEA plugin API 1.26 or newer for per-endpoint secret groups.
+- Known limitation: the host controls redirects and API 1.26 cannot disable
+  same-origin redirects per request. Configure the final, non-redirecting URL;
+  path-level isolation across redirects is not guaranteed.
+
 ## 0.3.0
 
 - Renamed to **AI Code Completion** for the public marketplace.
