@@ -12,8 +12,16 @@
       "group": "Model and endpoint",
       "type": "string",
       "title": "Endpoint",
-      "description": "Enter the service URL once. Apply settings to authorize the host. Use the AI status menu to test the connection or confirm a new key destination.",
+      "description": "Apply the service URL to authorize its host. For custom endpoints with authentication, save a key for the HTTPS address in the CodeRelay sidebar Settings.",
       "default": ""
+    },
+    "customAuth": {
+      "group": "Model and endpoint",
+      "type": "string",
+      "title": "Custom authentication",
+      "description": "api-key requires a key for the current HTTPS Base URL. Choose no-key only if your custom service does not require authentication.",
+      "enum": ["api-key", "no-key"],
+      "default": "api-key"
     },
     "model": {
       "group": "Model and endpoint",

@@ -169,7 +169,7 @@ impl AiCompletion {
             cfg.related_files,
             cfg.related_chars,
         );
-        let mut view = View::new(credentials::settings_body(&cfg, enabled, &related))
+        let view = View::new(credentials::settings_body(&cfg, enabled, &related))
             .button(button(
                 "inline-settings",
                 "Inline completion settings",
@@ -193,20 +193,6 @@ impl AiCompletion {
                 "Show status",
                 "查看状态",
             ));
-        if cfg.backend == Backend::Custom
-            && host::secret_is_set("custom-api-key")
-            && let Ok(endpoint) = backend::custom_key_endpoint(&cfg)
-            && !backend::key_destination_approved(endpoint)
-        {
-            // Carry the destination shown at render time so run_command can reject a stale click.
-            view.toolbar.push(
-                Button::new(
-                    &format!("bind-key:{endpoint}"),
-                    &tr_format!("Authorize key for {endpoint}", "授权向 {endpoint} 发送密钥"),
-                )
-                .icon("key"),
-            );
-        }
         with_notice(view, &self.sidebar.settings_notice)
     }
 
@@ -245,10 +231,7 @@ impl AiCompletion {
             "select-model" | "test" | "toggle" | "setup" | "status" => {
                 self.run_command(id, ctx, None)
             }
-            _ => match id.strip_prefix("bind-key:") {
-                Some(destination) => self.run_command("bind-key", ctx, Some(destination)),
-                None => Ok(None),
-            },
+            _ => Ok(None),
         }
     }
 }
@@ -354,6 +337,24 @@ impl Views for AiCompletion {
                 self.sidebar.settings_notice = self
                     .sidebar_settings_action("open-settings", ctx)
                     .unwrap_or_else(|err| Some(err.to_string()));
+            }
+            ("settings", ViewEvent::Message(message)) => {
+                let Some(payload) = message.strip_prefix(credentials::MESSAGE_PREFIX) else {
+                    return Ok(());
+                };
+                self.sidebar.show_completion_sources = false;
+                let cfg = Config::load();
+                self.sidebar.settings_notice = Some(match credentials::update(&cfg, payload) {
+                    Ok(notice) => {
+                        self.invalidate();
+                        self.refresh_status_with(&cfg);
+                        notice.into()
+                    }
+                    Err(notice) => {
+                        self.cfg = None;
+                        notice.into()
+                    }
+                });
             }
             ("settings", ViewEvent::Field(key, payload))
                 if key == crate::inline_diagnostic::STATUS_FIELD =>
@@ -462,28 +463,82 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_shows_only_the_active_key_status_and_management_link() {
+    fn sidebar_saves_and_deletes_only_the_displayed_current_endpoint_key() {
         let host = MockHost::install().with_capabilities(&["secrets", "storage"]);
-        host.set_secret("custom-api-key", "test-fixture");
-        for (backend, label) in [
-            ("ollama", None),
-            ("openai", Some("OpenAI API key")),
-            ("custom", Some("Custom endpoint API key")),
-        ] {
-            host.set_setting("backend", &serde_json::json!(backend).to_string());
-            if backend == "custom" {
-                host.set_setting("endpoint", r#""https://relay.test""#);
-            }
-            let html = settings_html(&mut AiCompletion::default());
-            assert!(!html.contains("<input") && !html.contains("test-fixture"));
-            assert_eq!(html.contains("Manage API key"), label.is_some());
-            if let Some(label) = label {
-                assert!(html.contains(label));
-            }
-            if backend == "custom" {
-                assert!(html.contains("Stored"));
-            }
-        }
+        let mut plugin = AiCompletion::default();
+        assert!(!settings_html(&mut plugin).contains("credential-key"));
+        host.set_setting("backend", r#""openai""#);
+        plugin.invalidate();
+        assert!(settings_html(&mut plugin).contains("Manage API key"));
+        host.set_setting("backend", r#""custom""#);
+        let a = "https://relay.test/gateway-a";
+        let b = "https://relay.test/gateway-b";
+        let select = |url: &str| {
+            host.set_setting("endpoint", &serde_json::json!(url).to_string());
+            backend::CustomKeyEndpoint::for_config(&Config::load())
+                .unwrap()
+                .slot()
+        };
+        let slot_a = select(a);
+        let slot_b = select(b);
+        host.declare_secret(&slot_a);
+        host.declare_secret(&slot_b);
+        select(a);
+        plugin.invalidate();
+        let html = settings_html(&mut plugin);
+        assert!(html.contains(a) && html.contains("No stored key available"));
+        assert!(html.contains(r#"type="password""#));
+        let send = |plugin: &mut AiCompletion, action: &str, base: &str, key: Option<&str>| {
+            let packet = serde_json::json!([action, base, key]);
+            let event = ViewEvent::Message(format!("{}{packet}", credentials::MESSAGE_PREFIX));
+            plugin
+                .handle("settings", event, &host.invocation())
+                .unwrap();
+        };
+        select(b); // No settings event yet: the form and cached config still show A.
+        send(&mut plugin, "save", a, Some("stale-fixture"));
+        assert!(
+            plugin
+                .sidebar
+                .settings_notice
+                .as_deref()
+                .unwrap()
+                .contains("changed")
+        );
+        assert!(!host::secret_is_set(&slot_a) && !host::secret_is_set(&slot_b));
+        assert!(settings_html(&mut plugin).contains(b));
+        send(&mut plugin, "save", b, Some("new-fixture"));
+        assert!(host::secret_is_set(&slot_b) && !host::secret_is_set(&slot_a));
+        let html = settings_html(&mut plugin);
+        assert!(html.contains("Stored") && html.contains("Delete key for this address"));
+        assert!(!html.contains("new-fixture"));
+        assert!(
+            host.logs()
+                .iter()
+                .all(|(_, entry)| !entry.contains("fixture"))
+        );
+        select(a);
+        send(&mut plugin, "delete", b, None);
+        assert!(host::secret_is_set(&slot_b));
+        select(b);
+        send(&mut plugin, "delete", b, None);
+        assert!(!host::secret_is_set(&slot_b));
+        assert!(host.requests().is_empty());
+    }
+
+    #[test]
+    fn denied_secret_writes_do_not_echo_the_key() {
+        let host = MockHost::install().with_capabilities(&[]);
+        host.set_setting("backend", r#""custom""#);
+        host.set_setting("endpoint", r#""https://relay.test""#);
+        let cfg = Config::load();
+        host.declare_secret(&backend::CustomKeyEndpoint::for_config(&cfg).unwrap().slot());
+        let result = credentials::update(&cfg, r#"["save","https://relay.test","denied-fixture"]"#);
+        assert_eq!(
+            result,
+            Err("Grant Secrets permission in the plugin settings.")
+        );
+        assert!(host.logs().is_empty());
     }
 
     #[test]

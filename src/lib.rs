@@ -242,6 +242,7 @@ fn context_key(cfg: &Config, prompt: &Prompt) -> u64 {
     let mut hash = DefaultHasher::new();
     cfg.backend.label().hash(&mut hash);
     cfg.endpoint.hash(&mut hash);
+    cfg.custom_no_key.hash(&mut hash);
     cfg.model.hash(&mut hash);
     cfg.api.as_str().hash(&mut hash);
     cfg.fim.as_str().hash(&mut hash);
@@ -279,7 +280,7 @@ impl AiCompletion {
 
     fn rate_limit_remaining(&self, cfg: &Config) -> Option<Duration> {
         let (endpoint, until) = self.rate_limit_until.as_ref()?;
-        if endpoint != config::base_url(&cfg.endpoint) {
+        if *endpoint != cfg.endpoint_identity() {
             return None;
         }
         until
@@ -310,7 +311,7 @@ impl AiCompletion {
             .unwrap_or(60)
             .clamp(1, 86400);
         self.rate_limit_until = Some((
-            config::base_url(&cfg.endpoint).to_owned(),
+            cfg.endpoint_identity(),
             Instant::now() + Duration::from_secs(seconds),
         ));
     }
@@ -519,7 +520,7 @@ impl AiCompletion {
         } else {
             tr("Enable OpenIDEA CodeRelay", "启用 OpenIDEA CodeRelay")
         };
-        let mut menu = vec![
+        let menu = vec![
             StatusMenuEntry::action(toggle, "toggle"),
             StatusMenuEntry::action(tr("Test connection", "测试连接"), "test"),
             StatusMenuEntry::action(tr("Switch model", "切换模型"), "select-model"),
@@ -528,20 +529,6 @@ impl AiCompletion {
             StatusMenuEntry::action(tr("Show status", "查看状态"), "status"),
             StatusMenuEntry::action(tr("Setup help", "配置指南"), "setup"),
         ];
-        if cfg.backend == config::Backend::Custom
-            && let Ok(endpoint) = backend::custom_key_endpoint(cfg)
-            && !backend::key_destination_approved(endpoint)
-        {
-            menu.insert(
-                0,
-                StatusMenuEntry::action(
-                    tr("Authorize API key destination", "授权 API 密钥发送地址"),
-                    "bind-key",
-                )
-                .with_description(endpoint)
-                .with_argument(endpoint),
-            );
-        }
         // Set the text first, then attach the menu. Some hosts update only the
         // menu when `set_status_item_menu` is called, leaving stale text.
         host::set_status_item(STATUS_ID, &item);
@@ -667,13 +654,13 @@ impl AiCompletion {
 
     fn available_models(&mut self, cfg: &Config) -> Result<Vec<String>, Failure> {
         self.check_rate_limit(cfg)?;
-        let base = config::base_url(&cfg.endpoint);
-        let (url, key) = match cfg.backend {
-            config::Backend::Ollama => (format!("{base}/api/tags"), "models"),
-            _ => (format!("{base}/v1/models"), "data"),
+        let (path, key) = match cfg.backend {
+            config::Backend::Ollama => ("/api/tags", "models"),
+            _ => ("/v1/models", "data"),
         };
+        let (url, auth) = backend::request_target(cfg, path)?;
         let mut request = HttpRequest::get(&url);
-        if let Some((name, value)) = backend::auth(cfg)? {
+        if let Some((name, value)) = auth {
             request = request.header(name, &value);
         }
         request.timeout_ms = Some(cfg.timeout_ms);
@@ -1154,32 +1141,6 @@ impl Plugin for AiCompletion {
                 };
                 Ok(Some(message))
             }
-            "bind-key" => {
-                let cfg = Config::load();
-                let endpoint = backend::custom_key_endpoint(&cfg)
-                    .map_err(|failure| Error::Invalid(failure.hint(&cfg)))?;
-                if cfg.backend != config::Backend::Custom
-                    || !host::secret_is_set("custom-api-key")
-                    || arg != Some(endpoint)
-                {
-                    return Err(Error::Invalid(
-                        tr(
-                            "Choose the destination again in the AI status menu.",
-                            "请在 AI 状态栏菜单中重新核对并选择发送地址。",
-                        )
-                        .into(),
-                    ));
-                }
-                host::storage::set(backend::KEY_DESTINATION, endpoint)?;
-                self.invalidate();
-                self.refresh_status_with(&cfg);
-                let message = tr_format!(
-                    "API key destination confirmed: {endpoint}",
-                    "已确认 API 密钥发送地址：{endpoint}"
-                );
-                self.notify_output(NotificationLevel::Info, &message);
-                Ok(Some(message))
-            }
             "toggle" => {
                 let cfg = self.config();
                 let next = cfg.set_enabled(!cfg.enabled)?;
@@ -1224,7 +1185,7 @@ impl Plugin for AiCompletion {
                 let cfg = self.config();
                 let message = if zh() {
                     format!(
-                        "在设置中启用编辑器的行内补全，然后打开「插件 → OpenIDEA CodeRelay」。填写服务地址和模型，应用设置并授权域名。使用自定义服务时，保存 API 密钥，然后从 AI 状态栏菜单确认发送目标并测试连接。\n\n当前：{} · {}\n{}",
+                        "在设置中启用编辑器的行内补全，然后打开「插件 → OpenIDEA CodeRelay」。填写服务地址和模型，应用设置并授权域名。使用自定义服务时，到 CodeRelay 侧栏的设置标签为当前 HTTPS 地址保存密钥；服务不要求鉴权时，在插件设置中选择无密钥。\n\n当前：{} · {}\n{}",
                         cfg.backend.label(),
                         cfg.model,
                         cfg.endpoint
@@ -1236,7 +1197,7 @@ impl Plugin for AiCompletion {
                      3. Choose the backend: Ollama, OpenAI or Custom.\n\
                      4. Ollama: `ollama serve` and `ollama pull {}`.\n\
                      5. Set the endpoint and model, then apply the value to approve the host.\n\
-                     6. Save the custom API key and confirm its HTTPS destination from the AI status menu.\n\
+                     6. In the CodeRelay sidebar Settings, save a key for the current custom HTTPS address. If the service does not require authentication, select No key in plugin settings.\n\
                      7. Enter your model ID in Settings. Or choose “Switch model” from the AI status menu.\n\
                      8. Run “OpenIDEA CodeRelay: Test Connection”.\n\n\
                      Current: {} · {}\n{}",
@@ -1728,6 +1689,7 @@ mod tests {
         );
 
         host.set_setting("backend", "\"custom\"");
+        host.set_setting("customAuth", r#""no-key""#);
         host.set_setting("endpoint", "\"https://localhost:9999\"");
         plugin.invalidate();
         host.on_fetch(|_| {
@@ -1857,6 +1819,7 @@ mod tests {
     fn a_custom_server_falls_back_to_chat_completions() {
         let host = host(&["events", "net:localhost"]);
         host.set_setting("backend", "\"custom\"");
+        host.set_setting("customAuth", r#""no-key""#);
         host.set_setting("endpoint", "\"https://localhost:9999\"");
         host.set_setting("model", "\"gpt-4o-mini\"");
         host.on_fetch(|request| {
@@ -2043,39 +2006,90 @@ mod tests {
     }
 
     #[test]
-    fn binding_requires_the_current_https_destination() {
-        let host = host(&["events", "net:localhost", "secrets"]);
-        host.set_setting("backend", "\"custom\"");
-        host.set_setting("endpoint", "\"https://localhost:9999/gateway/v1\"");
-        host.set_secret("custom-api-key", "fixture-key");
-        let mut plugin = AiCompletion::default();
-        let ctx = host.invocation();
-        assert!(plugin.run_command("bind-key", &ctx, None).is_err());
-        assert!(
-            plugin
-                .run_command("bind-key", &ctx, Some("https://localhost:9999/old"))
-                .is_err()
+    fn custom_requests_use_only_the_current_endpoints_key() {
+        let host = host(&["net:localhost", "secrets", "storage"]);
+        host.set_setting("backend", r#""custom""#);
+        let a = "https://localhost:9999/gateway-a";
+        let b = "https://localhost:9999/gateway-b";
+        let select = |url: &str| {
+            host.set_setting("endpoint", &serde_json::json!(url).to_string());
+            Config::load()
+        };
+        host.set_setting("customKeyDestination", &serde_json::json!(a).to_string());
+        host::storage::set("custom-key-base-url-v2", a).unwrap();
+        host.set_secret("custom-api-key", "legacy-fixture");
+        host.set_secret("api-key", "openai-fixture");
+        host.on_fetch(|req| {
+            let (status, body): (u16, &[u8]) = if req.url.ends_with("/v1/models") {
+                (200, br#"{"data":[{"id":"relay"}]}"#)
+            } else if req.url.ends_with("/v1/chat/completions") {
+                (200, br#"{"choices":[{"message":{"content":"example"}}]}"#)
+            } else {
+                (404, b"{}")
+            };
+            Ok(HttpResponse {
+                status,
+                headers: vec![],
+                body: body.to_vec(),
+            })
+        });
+        let blocked = |cfg: &Config| {
+            let mut plugin = AiCompletion::default();
+            let before = host.requests().len();
+            assert!(plugin.available_models(cfg).is_err());
+            assert!(plugin.send(cfg, &backend::test_prompt(), false).is_err());
+            assert_eq!(host.requests().len(), before);
+        };
+        let uses = |cfg: &Config, base: &str, key: &str| {
+            let mut plugin = AiCompletion::default();
+            let before = host.requests().len();
+            assert_eq!(plugin.available_models(cfg).unwrap(), ["relay"]);
+            assert!(matches!(
+                plugin.send(cfg, &backend::test_prompt(), false),
+                Ok(CompletionResponse::Text(Some(_)))
+            ));
+            let requests = host.requests();
+            assert_eq!(requests.len(), before + 3);
+            for (req, route) in
+                requests[before..]
+                    .iter()
+                    .zip(["models", "completions", "chat/completions"])
+            {
+                assert_eq!(req.url, format!("{base}/v1/{route}"));
+                assert!(
+                    req.headers
+                        .contains(&("Authorization".into(), format!("Bearer {key}")))
+                );
+            }
+        };
+        let cfg = select(a);
+        blocked(&cfg);
+        let slot_a = backend::CustomKeyEndpoint::for_config(&cfg).unwrap().slot();
+        host.set_secret(&slot_a, "fixture-a");
+        uses(&cfg, a, "fixture-a");
+        let cfg = select(b);
+        blocked(&cfg);
+        let slot_b = backend::CustomKeyEndpoint::for_config(&cfg).unwrap().slot();
+        host.set_secret(&slot_b, "fixture-b");
+        uses(&cfg, b, "fixture-b");
+        uses(
+            &select("HTTPS://LOCALHOST:9999/gateway-a/v1/chat/completions/"),
+            a,
+            "fixture-a",
         );
-        assert!(backend::auth(&Config::load()).is_err());
-        plugin
-            .run_command("bind-key", &ctx, Some("https://localhost:9999/gateway"))
-            .unwrap();
-        assert!(backend::auth(&Config::load()).unwrap().is_some());
-        for changed in [
-            "https://localhost:9998/gateway",
-            "https://localhost:9999/another",
-            "http://localhost:9999/gateway",
-        ] {
-            host.set_setting("endpoint", &serde_json::json!(changed).to_string());
-            assert!(backend::auth(&Config::load()).is_err());
-            assert!(
-                plugin
-                    .run_command("bind-key", &ctx, Some("https://localhost:9999/gateway"))
-                    .is_err()
-            );
-            assert!(plugin.available_models(&Config::load()).is_err());
-        }
-        assert!(host.requests().is_empty());
+        blocked(&select("https://localhost:9998/gateway-a"));
+        host.declare_secret(&slot_a);
+        host::secret_delete(&slot_a).unwrap();
+        blocked(&select(a));
+        uses(&select(b), b, "fixture-b");
+        // A stored key is unavailable after the user revokes Secrets permission.
+        let before = host.requests().len();
+        let host = host.with_capabilities(&["net:localhost", "storage"]);
+        let cfg = Config::load();
+        let mut plugin = AiCompletion::default();
+        assert!(plugin.available_models(&cfg).is_err());
+        assert!(plugin.send(&cfg, &backend::test_prompt(), false).is_err());
+        assert_eq!(host.requests().len(), before);
     }
 
     #[test]
@@ -2084,9 +2098,11 @@ mod tests {
         host.set_setting("backend", "\"custom\"");
         host.set_setting("api", "\"chat\"");
         host.set_setting("endpoint", "\"https://localhost:9999/v1\"");
-        host.set_setting("customKeyDestination", "\"https://localhost:9999\"");
         host.set_setting("model", "\"relay-model\"");
-        host.set_secret("custom-api-key", "fixture-key");
+        let slot = backend::CustomKeyEndpoint::for_config(&Config::load())
+            .unwrap()
+            .slot();
+        host.set_secret(&slot, "fixture-key");
         host.on_fetch(|request| {
             assert_eq!(request.url, "https://localhost:9999/v1/chat/completions");
             assert!(

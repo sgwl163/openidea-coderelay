@@ -13,21 +13,21 @@ OpenIDEA 的 AI 行内代码补全插件，支持 Ollama、OpenAI 以及兼容 O
 - 支持 Ollama、OpenAI 和自定义 OpenAI 兼容端点，可使用 completions 或 chat 接口。
 - 在编辑器中显示行内灰字建议，支持多行建议和手动触发。
 - 从 AI 状态栏菜单切换模型、测试连接和查看状态。
-- 支持端点授权、API 密钥发送目标确认、文件过滤及请求超时设置。
+- 开发版按自定义 HTTPS 服务地址分别保存 API 密钥，并支持文件过滤和请求超时设置。
 
 ## 安装与使用
 
 ### 安装插件
 
-从 [v0.1.7 发行页](https://github.com/sgwl163/openidea-coderelay/releases/tag/v0.1.7) 下载 `.oiplugin` 安装包。从旧版本升级时，可在发行页核对新签名公钥指纹。
+从 [v0.1.7 发行页](https://github.com/sgwl163/openidea-coderelay/releases/tag/v0.1.7) 下载 `.oiplugin` 安装包。已发布的 v0.1.7 不包含下文的按地址存储修复；新密钥设置流程仅适用于当前源码构建的开发版。从旧版本升级时，可在发行页核对新签名公钥指纹。
 
 在 OpenIDEA 中打开 **设置 → 插件 → 从磁盘安装插件**，选择该文件并按提示重启或重新加载插件。安装后确认 **OpenIDEA CodeRelay** 已启用，同时打开编辑器的 **Inline Completion**。
 
-如果要从源码运行开发版，需要 Rust、`wasm32-wasip2` 目标、Git Bash（或等价的 Bash 环境）和 OpenIDEA 插件 API 1.18。以下命令从仓库根目录运行：
+如果要从源码运行开发版，需要 Rust、`wasm32-wasip2` 目标、Git Bash（或等价的 Bash 环境）和 OpenIDEA v0.1.63（插件 API 1.26）或更新的兼容版本。以下命令从仓库根目录运行：
 
 ```powershell
 rustup target add wasm32-wasip2
-cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.55 ide-host --bin openidea-plugin
+cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.63 ide-host --bin openidea-plugin
 bash ./build.sh
 openidea-plugin link
 ```
@@ -52,7 +52,7 @@ Ollama 是默认后端，不需要 API 密钥。按以下步骤开始：
 1. 在插件设置中选择 `Backend`：OpenAI 官方接口选择 `openai`，其他 OpenAI 兼容服务选择 `custom`。
 2. 填写 `Endpoint` 并应用设置。可以填写服务根地址，也可以粘贴带 `/v1`、`/v1/completions` 或 `/v1/chat/completions` 的地址，插件会自动规范化路径。
 3. 填写 `Model`，或从 AI 状态栏菜单选择 **切换模型**。模型选择会保存在当前后端和服务地址下，并在重启后保留。
-4. 使用 OpenAI 时，在插件设置中保存 **OpenAI API key**；使用自定义服务时保存 **Custom endpoint API key**。然后从状态栏菜单选择 **授权 API 密钥发送地址**，核对目标地址后确认。更换自定义服务地址后必须重新确认。
+4. 使用 OpenAI 时，在插件设置中保存 **OpenAI API key**；使用自定义服务时，在 **CodeRelay 侧栏 → 设置** 核对当前 HTTPS 地址，再保存该地址的密钥。仅当服务无需鉴权时，在插件设置中将 **自定义服务鉴权** 设为 `no-key`。
 5. `API` 默认使用 `auto`。仅支持 `/v1/completions` 的服务选择 `completions`，仅支持 `/v1/chat/completions` 的服务选择 `chat`。
 6. 从状态栏菜单运行 **测试连接**；测试成功后回到编辑器输入代码即可生成行内建议。
 
@@ -60,7 +60,7 @@ Ollama 是默认后端，不需要 API 密钥。按以下步骤开始：
 
 默认 `When to suggest` 为 `smart`，会在行尾、空白边界、常见分隔符，以及右侧是空白或闭合标点的位置请求建议。也可以选择 `line-end`（只在行尾）、`before-punctuation`（行尾或闭合标点前）或 `always`（不限位置）。除 `always` 外，光标位于单词中间时不会请求建议。
 
-**自动补全的等待时间**由 IDE 控制。在 **设置 → 编辑器 → 常规 → Inline Completion** 中勾选 **Show only when typing pauses for** 可调整等待时间（初始值 500 毫秒）。在本项目锁定的 OpenIDEA v0.1.55 中，未勾选时使用 75 毫秒。连续输入或删除会重新计时，停顿后只针对最后的光标位置请求一次。[查看 v0.1.55 的行内补全设置定义](https://github.com/l0ng-ai/openidea/blob/ba880dac06a921162ae71c0f402c3655096bb1c2/src/features/settings/pages/editor/general.tsx#L877-L909)
+**自动补全的等待时间**由 IDE 控制。在 **设置 → 编辑器 → 常规 → Inline Completion** 中勾选 **Show only when typing pauses for** 可调整等待时间（初始值 500 毫秒）。在 OpenIDEA v0.1.55 中，未勾选时使用 75 毫秒。连续输入或删除会重新计时，停顿后只针对最后的光标位置请求一次。[查看 v0.1.55 的行内补全设置定义](https://github.com/l0ng-ai/openidea/blob/ba880dac06a921162ae71c0f402c3655096bb1c2/src/features/settings/pages/editor/general.tsx#L877-L909)
 
 **手动补全**可在键位设置中搜索 `Call Inline Completion`。OpenIDEA 0.1.58 的 IntelliJ Windows 默认键位为 `Alt+\`。手动命令立即发起请求，显示建议仍需等待服务响应。对 v0.1.55 编辑器调度代码的模拟时钟测试验证了默认和自定义等待时间，以及等待期间手动触发的行为：手动命令会立即发出，之前已排定的自动请求仍可能随后发出并取消尚未完成的请求。插件 API 1.18 只传入文档和光标位置，两种触发方式共用上述位置规则。
 
@@ -76,7 +76,9 @@ OpenIDEA v0.1.55 和 v0.1.58 的原版编辑器都会漏掉普通 Enter 的自�
 
 - **CodeRelay**：向当前配置的模型提问。
 - **预览**：检查生成的代码修改，确认后再应用。将修改写回编辑器需要可选权限 `editor.write`。
-- **设置**：模型和服务地址下显示当前服务的密钥状态。点击**管理密钥**打开原生插件设置，在底部的**密钥**区填写或替换。Ollama 隐藏密钥管理入口。自定义服务需先填写 HTTPS 地址，保存密钥后按提示授权发送目标。**行内补全设置**可以直接打开 IDE 的打字停顿选项。调用 IDE 命令需要可选权限 `ide.commands`。
+- **设置**：查看当前模型、服务地址和密钥状态。自定义服务在此按地址保存、替换或删除密钥；OpenAI 的独立密钥仍在原生插件设置中管理；Ollama 不显示密钥入口。**行内补全设置**可以直接打开 IDE 的打字停顿选项。
+
+**高风险权限 `ide.commands`** 只用于响应你在 CodeRelay 侧栏点击的设置按钮，调用 IDE 的 `file.settings` 命令打开插件或行内补全设置页；插件不会借此运行终端、启动程序或执行其他 IDE 命令。OpenIDEA 将此权限标为高风险，是因为该权限在平台层允许调用更广泛的 IDE 命令。拒绝授权后，补全、模型请求和代码修复仍可用；设置页可通过 **设置 → 插件 → OpenIDEA CodeRelay** 手动打开。
 
 在侧栏设置中点击**补全来源**，可以查看当前项目最近一次收到服务响应的行内请求所用的文件名，当前文件排在最前。重复命中缓存时会保留同一条记录。查看来源需要 `project.read` 权限。
 
@@ -100,10 +102,12 @@ CodeRelay 在本地列出操作。选择修复后，插件才会把目标代码�
 ## 配置自定义服务
 
 1. 将 `Backend` 设为 `custom`，填写 Base URL，应用设置并授权目标域名。
-2. 如需鉴权，在插件设置中保存 `Custom endpoint API key`，然后从 AI 状态栏菜单核对并授权密钥的 HTTPS 发送目标。更换服务地址后需重新确认。
+2. 默认使用 `api-key` 模式：打开 **CodeRelay 侧栏 → 设置**，核对显示的规范化 HTTPS 地址，为该地址保存密钥。没有对应密钥时不发送请求。HTTP 仅在明确选择 `no-key` 后可用。
 3. 根据服务支持情况选择 `API` 模式：`Auto`、`Completions` 或 `Chat`。仅提供 `/v1/chat/completions` 的服务请选择 `Chat`。
 4. 从 AI 状态栏菜单切换模型；也可在插件设置的 `Model` 字段指定模型 ID。
 5. 使用 AI 状态栏菜单中的「测试连接」验证配置。
+
+主机名大小写、默认端口、尾斜杠和常见 API 后缀不会创建新条目；不同网关路径或非默认端口使用各自的密钥。请勿在地址中填写用户名、密码、查询参数或片段。旧版共享密钥不会发送或迁移，请逐个地址重新录入；旧条目可在原生插件设置中删除。
 
 ## 构建与打包
 
@@ -115,7 +119,7 @@ CodeRelay 在本地列出操作。选择修复后，插件才会把目标代码�
 
 OpenIDEA 目前没有向行内补全提供窗口标识。插件会核对活动文件的路径、版本和文本，并在发现归属冲突时只使用当前文件。如果多个窗口打开同一项目，且活动文件和内容完全相同，插件可能无法区分这些窗口的标签页。需要严格隔离时，可关闭**相关标签页上下文**。
 
-建议使用不需要重定向的最终 HTTPS 地址。OpenIDEA 负责处理 HTTP 重定向，插件只能校验初始请求目标。
+请填写不重定向的最终 HTTPS 地址。OpenIDEA API 1.26 由宿主处理重定向，插件只能为初始请求选择匹配的密钥，无法阻止同源重定向把认证头带到另一条路径。不同路径属于不同信任方时，不要依赖此版本隔离重定向；要强制隔离每一跳，需要宿主支持。
 
 ## 许可证
 

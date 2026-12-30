@@ -7,7 +7,7 @@ license = "Apache-2.0"
 icon = "icon.svg"
 change-notes = "0.1.7 — CodeRelay uses a new publisher signing key. When updating from an earlier signed version, confirm the signer change in OpenIDEA."
 categories = ["ai"]
-engines.openidea = "^1.18"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = ["on-schedule:60", "on-startup-finished", "on-event:settings-changed", "on-view:ask", "on-view:preview", "on-view:settings"]
 
@@ -41,11 +41,6 @@ title = "OpenIDEA CodeRelay"
 
 schema = "settings.schema.json"
 
-[[contributes.commands]]
-id = "bind-key"
-title = "OpenIDEA CodeRelay: Authorize API Key Destination"
-category = "OpenIDEA CodeRelay"
-
 [[contributes.providers]]
 kinds = ["inline-completion", "code-actions"]
 languages = ["*"]
@@ -57,8 +52,13 @@ description = "Used only with the OpenAI backend at api.openai.com."
 
 [[contributes.secrets]]
 name = "custom-api-key"
-label = "Custom endpoint API key"
-description = "Sent only to the endpoint configured in Settings."
+label = "Legacy shared custom API key (unused)"
+description = "No longer sent. Delete this entry and re-enter keys for each HTTPS endpoint in the CodeRelay sidebar."
+
+[[contributes.secretGroups]]
+name = "custom-endpoint-keys"
+label = "Custom endpoint API keys"
+description = "Managed per HTTPS Base URL in the CodeRelay sidebar. Entry IDs are hashes of those URLs."
 
 [[contributes.commands]]
 id = "toggle"

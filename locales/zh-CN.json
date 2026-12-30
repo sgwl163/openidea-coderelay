@@ -11,7 +11,6 @@
   "Connection": "连接设置",
   "Model and endpoint": "模型与服务地址",
   "Advanced": "高级设置",
-  "OpenIDEA CodeRelay: Authorize API Key Destination": "OpenIDEA CodeRelay：授权 API 密钥发送地址",
   "OpenIDEA CodeRelay: Enable / Disable": "OpenIDEA CodeRelay：启用或停用",
   "OpenIDEA CodeRelay: Test Connection": "OpenIDEA CodeRelay：测试连接",
   "OpenIDEA CodeRelay: Switch Model": "OpenIDEA CodeRelay：切换模型",
@@ -24,7 +23,6 @@
   "Backend": "服务类型",
   "Ollama uses a local server. OpenAI uses api.openai.com. Custom talks to any OpenAI-compatible /v1/completions endpoint.": "Ollama 使用本地服务，OpenAI 使用官方服务，custom 用于连接兼容 OpenAI 接口的中转站。",
   "Endpoint": "服务地址（Base URL）",
-  "Enter the service URL once. Apply settings to authorize the host. Use the AI status menu to test the connection or confirm a new key destination.": "只填一次服务地址，应用设置时按提示授权域名。测试连接和确认新的密钥发送目标都在 AI 状态栏菜单中。",
   "Model": "模型",
   "Choose a model from the AI status menu. The status bar shows the active model, and your choice is saved across restarts. To override it, enter a different model ID here and apply the settings.": "在 AI 状态栏菜单中选择模型。状态栏显示当前模型，重启后仍会使用它。要覆盖这个选择，请在此输入其他模型 ID 并应用设置。",
   "When to suggest": "触发补全的时机",
@@ -52,5 +50,12 @@
   "Only these languages": "仅为这些语言补全",
   "Editor language ids (rust, go, typescript, …). Empty means every language.": "填写语言 ID，如 rust、go 或 typescript。留空表示所有语言。",
   "Skip these files": "跳过这些文件",
-  "Globs matched against the file name, or against the full path when the pattern contains a slash. Secrets and generated files are skipped by default.": "使用通配符匹配文件名；含斜杠时匹配完整路径。默认跳过密钥文件和生成文件。"
+  "Globs matched against the file name, or against the full path when the pattern contains a slash. Secrets and generated files are skipped by default.": "使用通配符匹配文件名；含斜杠时匹配完整路径。默认跳过密钥文件和生成文件。",
+  "Apply the service URL to authorize its host. For custom endpoints with authentication, save a key for the HTTPS address in the CodeRelay sidebar Settings.": "应用服务地址后按提示授权域名。自定义服务需要鉴权时，请在 CodeRelay 侧栏的设置标签为当前 HTTPS 地址保存密钥。",
+  "Custom authentication": "自定义服务鉴权",
+  "api-key requires a key for the current HTTPS Base URL. Choose no-key only if your custom service does not require authentication.": "api-key 要求为当前 HTTPS Base URL 保存密钥。仅当自定义服务无需鉴权时才选择 no-key。",
+  "Legacy shared custom API key (unused)": "旧版共享自定义 API 密钥（已停用）",
+  "No longer sent. Delete this entry and re-enter keys for each HTTPS endpoint in the CodeRelay sidebar.": "此密钥不再发送。请删除旧条目，再在 CodeRelay 侧栏按 HTTPS 地址重新录入。",
+  "Custom endpoint API keys": "自定义服务 API 密钥",
+  "Managed per HTTPS Base URL in the CodeRelay sidebar. Entry IDs are hashes of those URLs.": "在 CodeRelay 侧栏按 HTTPS Base URL 管理。条目 ID 是地址的哈希值。"
 }

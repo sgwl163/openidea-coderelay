@@ -2,6 +2,7 @@
 //! plugin storage so the status bar can toggle it without a settings round-trip.
 
 use openidea_plugin::host::{self, storage};
+use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -133,6 +134,7 @@ pub struct Config {
     pub enabled: bool,
     pub backend: Backend,
     pub endpoint: String,
+    pub custom_no_key: bool,
     pub model: String,
     pub api: Api,
     pub trigger: Trigger,
@@ -193,6 +195,7 @@ impl Default for Config {
             enabled: true,
             backend,
             endpoint: backend.default_endpoint().to_owned(),
+            custom_no_key: false,
             model: backend.default_model().to_owned(),
             api: Api::Auto,
             trigger: Trigger::Smart,
@@ -220,7 +223,7 @@ impl Config {
         let endpoint = if endpoint.trim().is_empty() {
             backend.default_endpoint().to_owned()
         } else {
-            endpoint.trim().trim_end_matches('/').to_owned()
+            endpoint.trim().to_owned()
         };
 
         let manual = string_setting("model", "");
@@ -234,7 +237,7 @@ impl Config {
         let model = selected
             .filter(|(saved_backend, saved_endpoint, saved_manual, _)| {
                 saved_backend == backend.label()
-                    && saved_endpoint == base_url(&endpoint)
+                    && *saved_endpoint == endpoint_identity(backend, &endpoint)
                     && saved_manual == manual
             })
             .map(|(_, _, _, model)| model)
@@ -250,6 +253,7 @@ impl Config {
             enabled,
             backend,
             endpoint,
+            custom_no_key: string_setting("customAuth", "api-key") == "no-key",
             model,
             api: Api::parse(&string_setting("api", "auto")),
             trigger: Trigger::parse(&string_setting("trigger", "smart")),
@@ -271,7 +275,7 @@ impl Config {
         let manual = string_setting("model", "");
         let selection = (
             self.backend.label(),
-            base_url(&self.endpoint),
+            self.endpoint_identity(),
             manual.trim(),
             model,
         );
@@ -283,6 +287,10 @@ impl Config {
         let mut next = self.clone();
         next.enabled = enabled;
         Ok(next)
+    }
+
+    pub fn endpoint_identity(&self) -> String {
+        endpoint_identity(self.backend, &self.endpoint)
     }
 
     pub fn host(&self) -> String {
@@ -325,6 +333,50 @@ pub fn host_of(endpoint: &str) -> String {
         .next()
         .unwrap_or(rest)
         .to_owned()
+}
+
+fn endpoint_identity(backend: Backend, endpoint: &str) -> String {
+    if backend == Backend::Custom {
+        custom_base_url(endpoint).unwrap_or_else(|| endpoint.to_owned())
+    } else {
+        base_url(endpoint).to_owned()
+    }
+}
+
+/// Parse a custom Base URL without letting the URL parser silently repair
+/// malformed authorities or normalize ambiguous gateway paths.
+pub fn custom_base_url(endpoint: &str) -> Option<String> {
+    let endpoint = endpoint.trim();
+    let (scheme, rest) = endpoint.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || endpoint.contains(['?', '#', '\\', '%'])
+        || endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() || authority.contains('@') || authority.ends_with(':') {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    if path.starts_with('/')
+        || path.contains("//")
+        || path.split('/').any(|piece| matches!(piece, "." | ".."))
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+    {
+        return None;
+    }
+    let url = Url::parse(endpoint).ok()?;
+    url.host()?;
+    Some(format!(
+        "{}{}",
+        &url[..url::Position::BeforePath],
+        base_url(url.path()),
+    ))
 }
 
 /// The endpoint without a trailing `/v1`, `/v1/completions` or
@@ -464,6 +516,46 @@ mod tests {
             "http://localhost:11434"
         );
         assert_eq!(base_url("https://host/api/v1"), "https://host/api");
+    }
+
+    #[test]
+    fn custom_base_urls_keep_gateway_paths_and_ports_distinct() {
+        let canonical = "https://relay.test/Gateway";
+        for equivalent in [
+            canonical,
+            "HTTPS://RELAY.TEST:443/Gateway/",
+            "https://relay.test/Gateway/v1",
+            "https://relay.test/Gateway/v1/chat/completions/",
+            "https://relay.test/Gateway/v1/completions",
+        ] {
+            assert_eq!(custom_base_url(equivalent).as_deref(), Some(canonical));
+        }
+        for distinct in [
+            "https://relay.test/gateway",
+            "https://relay.test/Gateway/b",
+            "https://relay.test:444/Gateway",
+        ] {
+            assert_eq!(custom_base_url(distinct).as_deref(), Some(distinct));
+        }
+        assert_eq!(
+            custom_base_url("https://[::1]:443/v1").as_deref(),
+            Some("https://[::1]")
+        );
+        for invalid in [
+            "https:///relay.test",
+            "https://@relay.test",
+            "https://user@relay.test",
+            "https://relay.test:invalid",
+            "https://relay.test/gateway?",
+            "https://relay.test/gateway#",
+            "https://relay.test/a/../b",
+            "https://relay.test/a/%2e%2e/b",
+            "https://relay.test/a//b",
+            "https://relay.test/gateway name",
+            "ftp://relay.test",
+        ] {
+            assert!(custom_base_url(invalid).is_none(), "accepted {invalid}");
+        }
     }
 
     #[test]

@@ -118,8 +118,8 @@ impl Failure {
             && !crate::backend::is_openai(&cfg.endpoint)
         {
             return tr_format!(
-                "{host} rejected the request. OpenAI mode sends no API key to this host. Choose custom in CodeRelay settings, apply, then authorize this endpoint for the custom API key in the AI status menu.",
-                "{host} 拒绝了请求。OpenAI 模式不会向该地址发送密钥。请在 CodeRelay 设置中将服务类型改为 custom 并应用，然后在 AI 状态栏菜单中授权向该地址发送自定义中转站密钥。"
+                "{host} rejected the request. OpenAI mode sends no API key to this host. Choose custom in CodeRelay settings, apply, then save a key for this HTTPS address in CodeRelay sidebar → Settings.",
+                "{host} 拒绝了请求。OpenAI 模式不会向该地址发送密钥。请在 CodeRelay 设置中将服务类型改为 custom 并应用，然后到 CodeRelay 侧栏 → 设置为该 HTTPS 地址保存密钥。"
             );
         }
         if crate::zh() {
@@ -147,11 +147,16 @@ impl Failure {
                 FailureKind::Auth => {
                     "鉴权失败，请检查 OpenIDEA CodeRelay 的 API 密钥和服务权限。".into()
                 }
-                FailureKind::RateLimit if self.message == "insufficient_quota" =>
-                    "服务返回 HTTP 429（insufficient_quota）。请检查中转站的余额或账号额度。".into(),
-                FailureKind::RateLimit if self.message == "rate_limit_exceeded" =>
-                    "服务返回 HTTP 429（rate_limit_exceeded）。请检查中转站的请求速率和并发限制。".into(),
-                FailureKind::RateLimit => "服务返回 HTTP 429。请检查请求频率和账号额度，稍后重试。".into(),
+                FailureKind::RateLimit if self.message == "insufficient_quota" => {
+                    "服务返回 HTTP 429（insufficient_quota）。请检查中转站的余额或账号额度。".into()
+                }
+                FailureKind::RateLimit if self.message == "rate_limit_exceeded" => {
+                    "服务返回 HTTP 429（rate_limit_exceeded）。请检查中转站的请求速率和并发限制。"
+                        .into()
+                }
+                FailureKind::RateLimit => {
+                    "服务返回 HTTP 429。请检查请求频率和账号额度，稍后重试。".into()
+                }
                 FailureKind::Timeout => format!(
                     "请求超时（插件设置上限 {} 毫秒）。请尝试响应更快的模型，或减少最大生成 Token 数。",
                     cfg.timeout_ms
@@ -282,7 +287,8 @@ mod tests {
                 status: 429,
                 headers: vec![],
                 body: serde_json::json!({"error": {"code": code, "message": "raw detail"}})
-                    .to_string().into_bytes(),
+                    .to_string()
+                    .into_bytes(),
             };
             let failure = Failure::from_response(&response, &cfg());
             assert_eq!(failure.kind, FailureKind::RateLimit);
