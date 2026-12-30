@@ -1,0 +1,63 @@
+--- a/src/editor/lsp/inlineCompletion.ts
++++ b/src/editor/lsp/inlineCompletion.ts
+@@ -7,5 +7,5 @@
+  * goes on; only servers advertising `inlineCompletionProvider` are asked.
+  */
+ import { completionStatus } from "@codemirror/autocomplete";
+-import { EditorSelection, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
++import { EditorSelection, StateEffect, StateField, Transaction, type EditorState, type Extension } from "@codemirror/state";
+ import { Decoration, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
+@@ -161,6 +161,7 @@
+   const sel = state.selection;
+   if (!doc || sel.ranges.length !== 1 || !sel.main.empty || view.state.readOnly) return false;
+   if (automatic && backoff.active(doc.doc)) return false;
++  if (!automatic) view.plugin(inlinePlugin)?.cancelPending();
+   cancelInflight();
+   const id = (inflight = nextRequestId());
+   const caret = sel.main.head;
+@@ -169,7 +170,7 @@
+       () => commands.lspInlineCompletion(id, doc.doc, offsetToPos(state.doc, caret), automatic),
+       () => inflight === id,
+     );
+-    if (view.state.doc !== state.doc || !view.state.selection.eq(sel)) return false;
++    if ((automatic && !view.hasFocus) || view.state.doc !== state.doc || !view.state.selection.eq(sel)) return false;
+     const suggestions = toSuggestions(view.state, caret, items);
+     view.dispatch({ effects: setGhost.of(suggestions.length ? { items: suggestions, index: 0, caret } : null) });
+     return suggestions.length > 0;
+@@ -189,13 +190,26 @@
+ }
+ 
+ const typedChange = (u: ViewUpdate) =>
+-  u.transactions.some((tr) => tr.isUserEvent("input.type") || tr.isUserEvent("delete"));
++  u.transactions.some((tr) => {
++    if (tr.isUserEvent("input.type") || tr.isUserEvent("delete")) return true;
++    // Enter, including newline-and-indent between matching delimiters.
++    if (tr.annotation(Transaction.userEvent) !== "input") return false;
++    let enter = false;
++    tr.changes.iterChanges((_from, _to, _start, _end, inserted) => {
++      if (inserted.lines >= 2 && inserted.lines <= 3 && /^(?:\n[ \t]*){1,2}$/.test(inserted.toString())) enter = true;
++    });
++    return enter;
++  });
+ 
+ const inlinePlugin = ViewPlugin.fromClass(
+   class {
+     private timer: ReturnType<typeof setTimeout> | undefined;
+     constructor(private view: EditorView) {}
++    cancelPending() {
++      clearTimeout(this.timer);
++    }
+     update(u: ViewUpdate) {
++      if (u.focusChanged && !this.view.hasFocus) this.cancelPending();
+       if (u.docChanged || u.selectionSet) {
+         clearTimeout(this.timer);
+         cancelInflight();
+@@ -220,7 +234,7 @@
+       const p = editorPrefs().inlineCompletion;
+       this.timer = setTimeout(
+         () => {
+-          if (completionStatus(this.view.state) !== "active") void requestInline(this.view, true);
++          if (this.view.hasFocus && completionStatus(this.view.state) !== "active") void requestInline(this.view, true);
+         },
+         p.onlyOnPause ? p.pauseMs : TYPING_DELAY,
+       );

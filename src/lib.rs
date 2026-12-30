@@ -28,10 +28,12 @@ macro_rules! tr_format {
 mod backend;
 mod config;
 mod errors;
+mod inline_diagnostic;
 mod postprocess;
 mod problems;
 mod prompt;
 mod quickfix;
+mod related;
 mod sidebar;
 mod sidebar_actions;
 
@@ -62,12 +64,16 @@ enum CompletionResponse {
     Failed(Failure),
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 enum CompletionOutcome {
     #[default]
     Pending,
-    Skipped,
+    Skipped(prompt::SkipReason),
+    Disabled,
+    RetryCooldown,
     Suggestion,
+    CachedSuggestion,
+    CachedEmpty,
     Empty,
     Cancelled,
     RateLimited,
@@ -77,16 +83,38 @@ enum CompletionOutcome {
 }
 
 impl CompletionOutcome {
-    fn label(self) -> &'static str {
+    fn label(&self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Pending => tr(
                 "Waiting for the editor to request completion",
                 "等待编辑器触发补全",
             ),
-            Self::Skipped => tr(
-                "Skipped by trigger, language, or file rules",
-                "未发请求（触发条件、语言或文件规则）",
+            Self::Disabled => tr("CodeRelay is disabled", "CodeRelay 已停用"),
+            Self::RetryCooldown => tr(
+                "Waiting to retry after a service error",
+                "服务出错，正在等待重试",
             ),
+            Self::Skipped(reason) => match reason {
+                prompt::SkipReason::FileRule(rule) => {
+                    return tr_format!("File excluded by {rule}", "文件被 {rule} 规则跳过").into();
+                }
+                prompt::SkipReason::Language => {
+                    tr("Language excluded by settings", "当前语言不在启用列表中")
+                }
+                prompt::SkipReason::Size => {
+                    tr("File exceeds 1,500,000 bytes", "文件超过 1,500,000 字节")
+                }
+                prompt::SkipReason::Position => tr("Caret position is invalid", "光标位置无效"),
+                prompt::SkipReason::Trigger => tr(
+                    "Skipped by trigger at this position",
+                    "光标位置不符合触发条件",
+                ),
+                prompt::SkipReason::InsideWord => {
+                    tr("Skipped by trigger inside a word", "光标位于单词中间")
+                }
+            },
+            Self::CachedSuggestion => tr("Suggestion from cache", "已从缓存返回补全建议"),
+            Self::CachedEmpty => tr("No suggestion (cached)", "无可用建议（命中缓存）"),
             Self::Suggestion => tr("Suggestion returned", "已返回补全建议"),
             Self::Empty => tr(
                 "Model returned no usable suggestion",
@@ -100,6 +128,7 @@ impl CompletionOutcome {
             Self::TimedOut => tr("Timed out", "请求超时"),
             Self::Failed => tr("Request failed", "请求失败"),
         }
+        .into()
     }
 }
 
@@ -108,11 +137,13 @@ pub struct AiCompletion {
     sidebar: sidebar::SidebarState,
     sidebar_actions: sidebar_actions::ActionState,
     problems: problems::ProblemCache,
+    related: related::RelatedCache,
+    related_events: bool,
+    recent_sources: Option<RecentSources>,
     cfg: Option<Rc<Config>>,
     last_error: Option<String>,
     last_error_kind: Option<FailureKind>,
-    /// One-entry cache: the same prefix/suffix must not hit the model again.
-    cached: Option<(u64, Option<String>)>,
+    cached: Option<CachedCompletion>,
     /// After a failure, do not hammer a dead server on every keystroke.
     retry_after: Option<Instant>,
     rate_limit_until: Option<(String, Instant)>,
@@ -125,7 +156,42 @@ pub struct AiCompletion {
     last_test: Option<String>,
     last_completion: CompletionOutcome,
     last_request_ms: Option<u128>,
+    last_request_key: Option<inline_diagnostic::RequestKey>,
     chat_route_until: Option<Instant>,
+}
+
+const EMPTY_COMPLETION_TTL: Duration = Duration::from_secs(2);
+
+struct CachedCompletion {
+    key: u64,
+    text: Option<String>,
+    received: Instant,
+}
+
+struct RecentSources {
+    project_root: String,
+    names: Vec<String>,
+}
+
+impl RecentSources {
+    fn from_prompt(prompt: &Prompt) -> Option<Self> {
+        let project_root = host::project_of(prompt.path)?.root().ok()?;
+        let names = std::iter::once(prompt.path)
+            .chain(
+                prompt
+                    .related_snippets
+                    .iter()
+                    .map(|snippet| snippet.path.as_str()),
+            )
+            .filter_map(|path| path.rsplit(['/', '\\']).next())
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+            .map(str::to_owned)
+            .collect();
+        Some(Self {
+            project_root,
+            names,
+        })
+    }
 }
 
 fn fetch(cfg: &Config, request: backend::Request) -> Result<HttpResponse, Error> {
@@ -146,6 +212,7 @@ fn send(
     prefer_chat: bool,
     build: impl Fn(RequestKind) -> Result<backend::Request, Failure>,
     begin_progress: impl FnOnce() -> Option<host::Task>,
+    mut dispatch: impl FnMut(backend::Request) -> Result<HttpResponse, Error>,
 ) -> Result<(RequestKind, Result<HttpResponse, Error>), Failure> {
     let auto_custom = cfg.api == config::Api::Auto && cfg.backend == config::Backend::Custom;
     let kind = if auto_custom && prefer_chat {
@@ -157,7 +224,7 @@ fn send(
     // Keep one status-bar task alive across both routes.
     let _progress = begin_progress();
     let mut kind = request.kind;
-    let mut result = fetch(cfg, request);
+    let mut result = dispatch(request);
 
     if auto_custom && matches!(&result, Ok(response) if matches!(response.status, 404 | 405)) {
         let alternative = match kind {
@@ -166,7 +233,7 @@ fn send(
         };
         let fallback = build(alternative)?;
         kind = fallback.kind;
-        result = fetch(cfg, fallback);
+        result = dispatch(fallback);
     }
     Ok((kind, result))
 }
@@ -175,6 +242,7 @@ fn context_key(cfg: &Config, prompt: &Prompt) -> u64 {
     let mut hash = DefaultHasher::new();
     cfg.backend.label().hash(&mut hash);
     cfg.endpoint.hash(&mut hash);
+    cfg.custom_no_key.hash(&mut hash);
     cfg.model.hash(&mut hash);
     cfg.api.as_str().hash(&mut hash);
     cfg.fim.as_str().hash(&mut hash);
@@ -187,6 +255,7 @@ fn context_key(cfg: &Config, prompt: &Prompt) -> u64 {
     prompt.indent.hash(&mut hash);
     prompt.path.hash(&mut hash);
     prompt.language.hash(&mut hash);
+    prompt.related_snippets.hash(&mut hash);
     hash.finish()
 }
 
@@ -196,6 +265,7 @@ impl AiCompletion {
     }
 
     fn invalidate(&mut self) {
+        self.recent_sources = None;
         self.cfg = None;
         self.last_error = None;
         self.last_error_kind = None;
@@ -204,12 +274,13 @@ impl AiCompletion {
         self.last_test = None;
         self.last_completion = CompletionOutcome::Pending;
         self.last_request_ms = None;
+        self.last_request_key = None;
         self.chat_route_until = None;
     }
 
     fn rate_limit_remaining(&self, cfg: &Config) -> Option<Duration> {
         let (endpoint, until) = self.rate_limit_until.as_ref()?;
-        if endpoint != config::base_url(&cfg.endpoint) {
+        if *endpoint != cfg.endpoint_identity() {
             return None;
         }
         until
@@ -240,7 +311,7 @@ impl AiCompletion {
             .unwrap_or(60)
             .clamp(1, 86400);
         self.rate_limit_until = Some((
-            config::base_url(&cfg.endpoint).to_owned(),
+            cfg.endpoint_identity(),
             Instant::now() + Duration::from_secs(seconds),
         ));
     }
@@ -249,18 +320,20 @@ impl AiCompletion {
         &mut self,
         cfg: &Config,
         prompt: &Prompt,
-        show_progress: bool,
+        inline: bool,
     ) -> Result<CompletionResponse, Failure> {
         self.check_rate_limit(cfg)?;
         let prefer_chat = self
             .chat_route_until
             .is_some_and(|until| Instant::now() < until);
-        let (kind, result) = send(
+        let mut received_response = false;
+        let mut request_started = None;
+        let sent = send(
             cfg,
             prefer_chat,
             |kind| backend::request_kind(cfg, prompt, kind),
             || {
-                show_progress.then(|| {
+                inline.then(|| {
                     self.render_status(cfg, true);
                     let model = &cfg.model;
                     let title = tr_format!(
@@ -270,7 +343,24 @@ impl AiCompletion {
                     host::begin_task(&title, false)
                 })
             },
-        )?;
+            |request| {
+                if inline {
+                    request_started.get_or_insert_with(Instant::now);
+                }
+                let result = fetch(cfg, request);
+                received_response |= result.is_ok();
+                result
+            },
+        );
+        if inline {
+            self.last_request_ms = request_started.map(|at| at.elapsed().as_millis());
+        }
+        // A response (including HTTP errors) confirms dispatch. Host errors can occur
+        // before any bytes leave the IDE, e.g. when network permission is denied.
+        if inline && received_response {
+            self.recent_sources = RecentSources::from_prompt(prompt);
+        }
+        let (kind, result) = sent?;
         let unsupported = matches!(&result, Ok(r) if matches!(r.status, 404 | 405));
         let outcome = match result {
             Ok(response) if response.status == 200 => {
@@ -325,7 +415,7 @@ impl AiCompletion {
     }
 
     fn record_completion(&mut self, outcome: CompletionOutcome, cfg: &Config) {
-        if self.last_completion != outcome {
+        if self.last_request_ms.take().is_some() || self.last_completion != outcome {
             self.last_completion = outcome;
             self.refresh_status_with(cfg);
         }
@@ -393,8 +483,12 @@ impl AiCompletion {
             )
         } else {
             let label = match self.last_completion {
-                CompletionOutcome::Suggestion => tr("ready", "建议就绪"),
-                CompletionOutcome::Empty => tr("no suggestion", "无建议"),
+                CompletionOutcome::Suggestion | CompletionOutcome::CachedSuggestion => {
+                    tr("ready", "建议就绪")
+                }
+                CompletionOutcome::Empty | CompletionOutcome::CachedEmpty => {
+                    tr("no suggestion", "无建议")
+                }
                 CompletionOutcome::Cancelled => tr("cancelled", "已取消"),
                 _ => "",
             };
@@ -426,7 +520,7 @@ impl AiCompletion {
         } else {
             tr("Enable OpenIDEA CodeRelay", "启用 OpenIDEA CodeRelay")
         };
-        let mut menu = vec![
+        let menu = vec![
             StatusMenuEntry::action(toggle, "toggle"),
             StatusMenuEntry::action(tr("Test connection", "测试连接"), "test"),
             StatusMenuEntry::action(tr("Switch model", "切换模型"), "select-model"),
@@ -435,20 +529,6 @@ impl AiCompletion {
             StatusMenuEntry::action(tr("Show status", "查看状态"), "status"),
             StatusMenuEntry::action(tr("Setup help", "配置指南"), "setup"),
         ];
-        if cfg.backend == config::Backend::Custom
-            && let Ok(endpoint) = backend::custom_key_endpoint(cfg)
-            && !backend::key_destination_approved(endpoint)
-        {
-            menu.insert(
-                0,
-                StatusMenuEntry::action(
-                    tr("Authorize API key destination", "授权 API 密钥发送地址"),
-                    "bind-key",
-                )
-                .with_description(endpoint)
-                .with_argument(endpoint),
-            );
-        }
         // Set the text first, then attach the menu. Some hosts update only the
         // menu when `set_status_item_menu` is called, leaving stale text.
         host::set_status_item(STATUS_ID, &item);
@@ -517,9 +597,22 @@ impl AiCompletion {
         }
     }
 
-    fn test_connection(&mut self, cfg: &Config) -> Result<String, Error> {
+    fn test_connection(&mut self, cfg: &Config, notify: bool) -> Result<String, Error> {
         let prompt = backend::test_prompt();
+        let cooling_down = self.rate_limit_remaining(cfg).is_some();
         let result = self.send(cfg, &prompt, false);
+        match &result {
+            Ok(CompletionResponse::Text(_)) => {
+                self.last_error = None;
+                self.last_error_kind = None;
+                self.retry_after = None;
+            }
+            Ok(CompletionResponse::Failed(failure)) | Err(failure) if !cooling_down => {
+                self.last_error = Some(failure.hint(cfg));
+                self.last_error_kind = Some(failure.kind);
+            }
+            _ => {}
+        }
         let (message, level) = match result {
             Ok(CompletionResponse::Text(Some(raw))) => {
                 let message = match postprocess::clean(&raw, &prompt, cfg.max_lines) {
@@ -553,7 +646,7 @@ impl AiCompletion {
         };
         self.last_test = Some(message.clone());
         self.refresh_status_with(cfg);
-        if let Some(level) = level {
+        if notify && let Some(level) = level {
             self.notify_output(level, &message);
         }
         Ok(message)
@@ -561,13 +654,13 @@ impl AiCompletion {
 
     fn available_models(&mut self, cfg: &Config) -> Result<Vec<String>, Failure> {
         self.check_rate_limit(cfg)?;
-        let base = config::base_url(&cfg.endpoint);
-        let (url, key) = match cfg.backend {
-            config::Backend::Ollama => (format!("{base}/api/tags"), "models"),
-            _ => (format!("{base}/v1/models"), "data"),
+        let (path, key) = match cfg.backend {
+            config::Backend::Ollama => ("/api/tags", "models"),
+            _ => ("/v1/models", "data"),
         };
+        let (url, auth) = backend::request_target(cfg, path)?;
         let mut request = HttpRequest::get(&url);
-        if let Some((name, value)) = backend::auth(cfg)? {
+        if let Some((name, value)) = auth {
             request = request.header(name, &value);
         }
         request.timeout_ms = Some(cfg.timeout_ms);
@@ -662,7 +755,43 @@ impl AiCompletion {
         Ok(None)
     }
 
+    #[cfg(test)]
     fn status_text(&self, cfg: &Config) -> String {
+        self.status_text_with_editor(cfg, None)
+    }
+
+    fn status_text_with_editor(
+        &self,
+        cfg: &Config,
+        editor: Option<&inline_diagnostic::EditorDiagnostic>,
+    ) -> String {
+        let diagnostic = match editor {
+            Some(editor) if self.last_request_key.as_ref() == Some(&editor.key) => {
+                format!(
+                    "{}
+{}",
+                    editor.label(),
+                    self.diagnostic_text(cfg)
+                )
+            }
+            Some(editor) => {
+                let previous = self.diagnostic_text(cfg);
+                let current = editor.label();
+                tr_format!(
+                    "{current}
+No matching CodeRelay invocation recorded.
+
+Earlier CodeRelay status
+{previous}",
+                    "{current}
+尚无与本次触发匹配的 CodeRelay 调用记录。
+
+先前的 CodeRelay 状态
+{previous}"
+                )
+            }
+            None => self.diagnostic_text(cfg),
+        };
         if zh() {
             return format!(
                 "启用状态：{}\n服务类型：{}\n服务地址：{}\n模型：{}\n接口类型：{}\n超时：{} 毫秒{}\n\n{}",
@@ -680,7 +809,7 @@ impl AiCompletion {
                     .as_ref()
                     .map(|error| format!("\n最近错误：{error}"))
                     .unwrap_or_default(),
-                self.diagnostic_text(cfg),
+                diagnostic,
             );
         }
         let trigger = match cfg.trigger {
@@ -712,7 +841,7 @@ impl AiCompletion {
         if let Some(error) = &self.last_error {
             lines.push(format!("Last error: {error}"));
         }
-        lines.push(self.diagnostic_text(cfg));
+        lines.push(diagnostic);
         lines.join("\n")
     }
 }
@@ -735,6 +864,7 @@ impl AiCompletion {
             prefer_chat,
             |kind| backend::instruction_request(cfg, system, user, kind),
             || Some(host::begin_task(progress_title, false)),
+            |request| fetch(cfg, request),
         )
         .map_err(report)?;
         let response = response.map_err(|error| {
@@ -806,6 +936,9 @@ impl Providers for AiCompletion {
     }
 
     fn inline_completion(&mut self, doc: &Document, at: Position) -> Option<InlineSuggestion> {
+        self.last_request_key = host::setting(inline_diagnostic::REQUEST_SETTING)
+            .as_deref()
+            .and_then(inline_diagnostic::RequestKey::parse);
         if !self.logged_call {
             self.logged_call = true;
             host::log(
@@ -818,6 +951,7 @@ impl Providers for AiCompletion {
         }
         let cfg = self.config();
         if !cfg.enabled {
+            self.record_completion(CompletionOutcome::Disabled, &cfg);
             return None;
         }
         if self.rate_limit_remaining(&cfg).is_some() {
@@ -825,31 +959,35 @@ impl Providers for AiCompletion {
             return None;
         }
         if self.retry_after.is_some_and(|at| Instant::now() < at) {
+            self.record_completion(CompletionOutcome::RetryCooldown, &cfg);
             return None;
         }
-        let Some(prompt) = prompt::build(doc, at, &cfg) else {
-            if !self.logged_skip {
-                self.logged_skip = true;
-                host::log(
-                    LogLevel::Info,
-                    &format!(
-                        "OpenIDEA CodeRelay: no request for {}:{}.{} (trigger, language or skip rule)",
-                        doc.path, at.line, at.character
-                    ),
-                );
+        let mut prompt = match prompt::build(doc, at, &cfg) {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                let outcome = CompletionOutcome::Skipped(reason);
+                if !self.logged_skip {
+                    self.logged_skip = true;
+                    host::log(
+                        LogLevel::Info,
+                        &format!("OpenIDEA CodeRelay: {}", outcome.label()),
+                    );
+                }
+                self.record_completion(outcome, &cfg);
+                return None;
             }
-            self.record_completion(CompletionOutcome::Skipped, &cfg);
-            return None;
         };
+        prompt.related_snippets = self.related.snippets(doc, at, &cfg);
         let key = context_key(&cfg, &prompt);
-        if let Some((cached_key, cached)) = &self.cached
-            && *cached_key == key
+        if let Some(entry) = &self.cached
+            && entry.key == key
+            && (entry.text.is_some() || entry.received.elapsed() < EMPTY_COMPLETION_TTL)
         {
-            let cached = cached.clone();
+            let cached = entry.text.clone();
             let outcome = if cached.is_some() {
-                CompletionOutcome::Suggestion
+                CompletionOutcome::CachedSuggestion
             } else {
-                CompletionOutcome::Empty
+                CompletionOutcome::CachedEmpty
             };
             self.record_completion(outcome, &cfg);
             return cached.map(|insert_text| InlineSuggestion {
@@ -858,13 +996,15 @@ impl Providers for AiCompletion {
             });
         }
 
-        let started = Instant::now();
         let result = self.send(&cfg, &prompt, true);
-        self.last_request_ms = result.as_ref().ok().map(|_| started.elapsed().as_millis());
         match result {
             Ok(CompletionResponse::Text(raw)) => {
                 let text = raw.and_then(|raw| postprocess::clean(&raw, &prompt, cfg.max_lines));
-                self.cached = Some((key, text.clone()));
+                self.cached = Some(CachedCompletion {
+                    key,
+                    text: text.clone(),
+                    received: Instant::now(),
+                });
                 let outcome = if text.is_some() {
                     CompletionOutcome::Suggestion
                 } else {
@@ -908,8 +1048,8 @@ impl Providers for AiCompletion {
 impl Plugin for AiCompletion {
     fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
         let _ = host::subscribe(EventKind::SettingsChanged);
-        let _ = host::subscribe(EventKind::EditorFocused);
-        self.problems.subscribe(ctx);
+        let focused = host::subscribe(EventKind::EditorFocused).is_ok();
+        self.related_events = self.problems.subscribe(ctx) && focused;
         let cfg = self.config();
         host::log(
             LogLevel::Info,
@@ -927,6 +1067,13 @@ impl Plugin for AiCompletion {
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         self.problems.handle_events(events, ctx);
+        if self.recent_sources.as_ref().is_some_and(|recent| {
+            events.iter().any(
+                |event| matches!(event, Event::ProjectClosed(root) if root == &recent.project_root),
+            )
+        }) {
+            self.recent_sources = None;
+        }
         if events
             .iter()
             .any(|event| matches!(event, Event::EditorFocused(_)))
@@ -938,42 +1085,60 @@ impl Plugin for AiCompletion {
             .iter()
             .any(|event| matches!(event, Event::Other { kind, .. } if kind == "settings-changed"));
         if settings_changed {
+            self.related = related::RelatedCache::default();
             self.invalidate();
             self.refresh_status();
+        }
+        let cfg = self.config();
+        self.track_recent_change(events, ctx, &cfg);
+        self.related
+            .handle_events(events, ctx, &cfg, self.related_events);
+        if cfg.enabled
+            && self.last_error_kind.is_some()
+            && events.iter().any(|event| matches!(event, Event::Scheduled))
+            && self.rate_limit_remaining(&cfg).is_none()
+            && self.retry_after.is_none_or(|at| Instant::now() >= at)
+        {
+            let _ = self.test_connection(&cfg, false);
         }
     }
 
     fn run_command(
         &mut self,
         id: &str,
-        _ctx: &Invocation,
+        ctx: &Invocation,
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
-            "bind-key" => {
-                let cfg = Config::load();
-                let endpoint = backend::custom_key_endpoint(&cfg)
-                    .map_err(|failure| Error::Invalid(failure.hint(&cfg)))?;
-                if cfg.backend != config::Backend::Custom
-                    || !host::secret_is_set("custom-api-key")
-                    || arg != Some(endpoint)
-                {
-                    return Err(Error::Invalid(
+            "recent-sources" | "clear-recent-sources" => {
+                let root = ctx.project().and_then(|project| project.root().ok());
+                let recent = self
+                    .recent_sources
+                    .as_ref()
+                    .filter(|recent| Some(&recent.project_root) == root.as_ref());
+                let message = match recent {
+                    Some(_) if id == "clear-recent-sources" => {
+                        self.recent_sources = None;
                         tr(
-                            "Choose the destination again in the AI status menu.",
-                            "请在 AI 状态栏菜单中重新核对并选择发送地址。",
+                            "Recent source filenames cleared.",
+                            "已清除最近的来源文件名。",
                         )
-                        .into(),
-                    ));
-                }
-                host::storage::set(backend::KEY_DESTINATION, endpoint)?;
-                self.invalidate();
-                self.refresh_status_with(&cfg);
-                let message = tr_format!(
-                    "API key destination confirmed: {endpoint}",
-                    "已确认 API 密钥发送地址：{endpoint}"
-                );
-                self.notify_output(NotificationLevel::Info, &message);
+                        .into()
+                    }
+                    Some(recent) if !recent.names.is_empty() => format!(
+                        "{}\n{}",
+                        tr(
+                            "Files used in the last confirmed inline request",
+                            "最近一次已确认的行内补全请求使用的文件"
+                        ),
+                        recent.names.join("\n")
+                    ),
+                    _ => tr(
+                        "No recent source filenames for this project.",
+                        "当前项目暂无最近的来源文件名。",
+                    )
+                    .into(),
+                };
                 Ok(Some(message))
             }
             "toggle" => {
@@ -985,12 +1150,16 @@ impl Plugin for AiCompletion {
                     tr("OpenIDEA CodeRelay is off.", "OpenIDEA CodeRelay 已停用。")
                 };
                 host::log(LogLevel::Info, &format!("OpenIDEA CodeRelay: {message}"));
+                self.related = related::RelatedCache::default();
+                self.recent_sources = None;
                 self.cfg = Some(Rc::new(next));
                 self.last_error = None;
                 self.last_error_kind = None;
                 self.cached = None;
                 self.retry_after = None;
                 self.last_completion = CompletionOutcome::Pending;
+                self.last_request_ms = None;
+                self.last_request_key = None;
                 self.refresh_status();
                 host::notify(NotificationLevel::Info, "OpenIDEA CodeRelay", message);
                 Ok(Some(message.to_owned()))
@@ -999,7 +1168,7 @@ impl Plugin for AiCompletion {
                 let cfg = self.config();
                 self.retry_after = None;
                 self.cached = None;
-                self.test_connection(&cfg).map(Some)
+                self.test_connection(&cfg, true).map(Some)
             }
             "select-model" => {
                 let cfg = self.config();
@@ -1007,7 +1176,8 @@ impl Plugin for AiCompletion {
             }
             "status" => {
                 let cfg = self.config();
-                let message = self.status_text(&cfg);
+                let editor = arg.and_then(inline_diagnostic::EditorDiagnostic::parse);
+                let message = self.status_text_with_editor(&cfg, editor.as_ref());
                 self.notify_output(NotificationLevel::Info, &message);
                 Ok(Some(message))
             }
@@ -1015,7 +1185,7 @@ impl Plugin for AiCompletion {
                 let cfg = self.config();
                 let message = if zh() {
                     format!(
-                        "在设置中启用编辑器的行内补全，然后打开「插件 → OpenIDEA CodeRelay」。填写服务地址和模型，应用设置并授权域名。使用自定义服务时，保存 API 密钥，然后从 AI 状态栏菜单确认发送目标并测试连接。\n\n当前：{} · {}\n{}",
+                        "在设置中启用编辑器的行内补全，然后打开「插件 → OpenIDEA CodeRelay」。填写服务地址和模型，应用设置并授权域名。使用自定义服务时，到 CodeRelay 侧栏的设置标签为当前 HTTPS 地址保存密钥；服务不要求鉴权时，在插件设置中选择无密钥。\n\n当前：{} · {}\n{}",
                         cfg.backend.label(),
                         cfg.model,
                         cfg.endpoint
@@ -1027,7 +1197,7 @@ impl Plugin for AiCompletion {
                      3. Choose the backend: Ollama, OpenAI or Custom.\n\
                      4. Ollama: `ollama serve` and `ollama pull {}`.\n\
                      5. Set the endpoint and model, then apply the value to approve the host.\n\
-                     6. Save the custom API key and confirm its HTTPS destination from the AI status menu.\n\
+                     6. In the CodeRelay sidebar Settings, save a key for the current custom HTTPS address. If the service does not require authentication, select No key in plugin settings.\n\
                      7. Enter your model ID in Settings. Or choose “Switch model” from the AI status menu.\n\
                      8. Run “OpenIDEA CodeRelay: Test Connection”.\n\n\
                      Current: {} · {}\n{}",
@@ -1087,6 +1257,139 @@ mod tests {
         host.set_setting("timeoutMs", "4000");
         host.set_setting("skipGlobs", "[]");
         host
+    }
+
+    #[test]
+    fn typescript_object_continues_on_an_indented_line_without_a_comment() {
+        let host = host(&["events", "net:localhost"]);
+        host.set_setting("api", "\"chat\"");
+        host.set_setting("trigger", "\"smart\"");
+        host.on_fetch(|req| {
+            let body: serde_json::Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+            let context = body["messages"][1]["content"].as_str().unwrap();
+            assert!(context.contains("sibling entry"));
+            assert!(context.contains("    <CURSOR>\r\n};"));
+            Ok(HttpResponse { status: 200, headers: vec![], body: serde_json::json!({"choices":[{"message":{"content":"\n    japanese: \"ja\",\n};"}}]}).to_string().into_bytes() })
+        });
+        let doc = Document {
+            path: "/p/languages.ts".into(),
+            language: "typescript".into(),
+            version: 2,
+            text: "const aliases = {\r\n    english: \"en\",\r\n    \r\n};".into(),
+        };
+        let suggestion = AiCompletion::default()
+            .inline_completion(&doc, Position::new(2, 4))
+            .unwrap();
+        assert_eq!(suggestion.insert_text, "japanese: \"ja\",");
+    }
+
+    #[test]
+    fn related_tab_edit_close_and_opt_out_change_the_next_inline_request() {
+        for api in ["chat", "completions"] {
+            let host = host(&["events", "net:localhost", "project.read"]);
+            host.set_project_root(Some("/p"));
+            let sources = |plugin: &mut AiCompletion| {
+                plugin
+                    .run_command("recent-sources", &host.invocation(), None)
+                    .unwrap()
+                    .unwrap()
+            };
+            host.set_setting("api", &serde_json::json!(api).to_string());
+            host.on_fetch(|_| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"choices":[{"text":"", "message":{"content":""}}]}"#.to_vec(),
+                })
+            });
+            let page = Document {
+                path: "/p/Page.tsx".into(),
+                language: "typescriptreact".into(),
+                version: 1,
+                text: "import { getUser } from './api';\ngetUser(".into(),
+            };
+            let mut api_doc = Document {
+                path: "/p/api.ts".into(),
+                language: "typescript".into(),
+                version: 1,
+                text: "export function getUser(oldId: number) {}".into(),
+            };
+            let css = Document {
+                path: "/p/style.css".into(),
+                language: "css".into(),
+                version: 1,
+                text: ".unrelated_sidebar { color: red; }".into(),
+            };
+            let mut plugin = AiCompletion::default();
+            let cfg = plugin.config();
+            let complete = |plugin: &mut AiCompletion| {
+                assert!(
+                    plugin
+                        .inline_completion(&page, Position::new(1, 8))
+                        .is_none()
+                );
+                let requests = host.requests();
+                String::from_utf8(requests.last().unwrap().body.clone().unwrap()).unwrap()
+            };
+            plugin.related.set_open_documents(
+                "/p",
+                &[page.clone(), api_doc.clone(), css.clone()],
+                &cfg,
+            );
+            let empty = sources(&mut plugin);
+            let initial = complete(&mut plugin);
+            assert_eq!(
+                sources(&mut plugin).lines().skip(1).collect::<Vec<_>>(),
+                ["Page.tsx", "api.ts"]
+            );
+            host.set_project_root(Some("/other"));
+            assert_eq!(sources(&mut plugin), empty);
+            plugin
+                .run_command("clear-recent-sources", &host.invocation(), None)
+                .unwrap();
+            host.set_project_root(Some("/p"));
+            assert!(sources(&mut plugin).ends_with("api.ts"));
+            plugin
+                .run_command("clear-recent-sources", &host.invocation(), None)
+                .unwrap();
+            assert!(initial.contains("oldId"));
+            assert!(!initial.contains("unrelated_sidebar"));
+            complete(&mut plugin);
+            assert_eq!(host.requests().len(), 1);
+            assert_eq!(sources(&mut plugin), empty);
+            api_doc.version += 1;
+            api_doc.text = api_doc.text.replace("oldId", "userName");
+            plugin.related.set_open_documents(
+                "/p",
+                &[page.clone(), api_doc.clone(), css.clone()],
+                &cfg,
+            );
+            let edited = complete(&mut plugin);
+            assert!(edited.contains("userName") && !edited.contains("oldId"));
+            plugin
+                .related
+                .set_open_documents("/p", &[page.clone(), css.clone()], &cfg);
+            let local_only = complete(&mut plugin);
+            assert!(!local_only.contains("userName"));
+            plugin
+                .related
+                .set_open_documents("/p", &[page.clone(), api_doc, css], &cfg);
+            host.set_setting("relatedTabs", "false");
+            plugin.handle_events(
+                &[Event::Other {
+                    kind: "settings-changed".into(),
+                    data: "{}".into(),
+                }],
+                &host.invocation(),
+            );
+            assert_eq!(sources(&mut plugin), empty);
+            assert_eq!(complete(&mut plugin), local_only);
+            assert_eq!(
+                sources(&mut plugin).lines().skip(1).collect::<Vec<_>>(),
+                ["Page.tsx"]
+            );
+            assert_eq!(host.requests().len(), 4);
+        }
     }
 
     #[test]
@@ -1386,6 +1689,7 @@ mod tests {
         );
 
         host.set_setting("backend", "\"custom\"");
+        host.set_setting("customAuth", r#""no-key""#);
         host.set_setting("endpoint", "\"https://localhost:9999\"");
         plugin.invalidate();
         host.on_fetch(|_| {
@@ -1410,6 +1714,79 @@ mod tests {
         assert!(text.contains("qwen2.5-coder:1.5b"));
         assert!(text.contains("API: auto"));
         assert!(text.contains("Languages: all"));
+    }
+
+    #[test]
+    fn recent_sources_require_a_confirmed_inline_request() {
+        let denied = host(&["project.read"]);
+        denied.set_project_root(Some("/p"));
+        let mut plugin = AiCompletion::default();
+        let document = doc("let private_value = ");
+        let at = Position::new(0, 20);
+        assert!(plugin.inline_completion(&document, at).is_none());
+        assert!(denied.requests().is_empty());
+        assert!(plugin.recent_sources.is_none());
+        drop(denied);
+
+        let host = host(&["net:localhost", "project.read"]);
+        host.set_project_root(Some("/p"));
+        host.set_locale("zh-CN");
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: b"private response".to_vec(),
+            })
+        });
+        let mut plugin = AiCompletion::default();
+        let _ = plugin.run_command("test", &host.invocation(), None);
+        assert_eq!(host.requests().len(), 1);
+        assert!(plugin.recent_sources.is_none());
+        assert!(plugin.inline_completion(&document, at).is_none());
+        assert_eq!(host.requests().len(), 2);
+        let text = plugin
+            .run_command("recent-sources", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, "最近一次已确认的行内补全请求使用的文件\na.rs");
+        plugin.handle_events(&[Event::ProjectClosed("/p".into())], &host.invocation());
+        assert!(plugin.recent_sources.is_none());
+    }
+
+    #[test]
+    fn retrying_an_empty_blank_line_can_get_a_suggestion_without_typing() {
+        let host = host(&["events", "net:localhost"]);
+        let mut plugin = AiCompletion::default();
+        let doc = doc("fn run() {\n    \n}");
+        let at = Position::new(1, 4);
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"choices":[{"text":""}]}"#.to_vec(),
+            })
+        });
+        assert!(plugin.inline_completion(&doc, at).is_none());
+        assert!(plugin.inline_completion(&doc, at).is_none());
+        assert_eq!(host.requests().len(), 1);
+        plugin.cached.as_mut().unwrap().received -= EMPTY_COMPLETION_TTL;
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"choices":[{"text":"work();"}]}"#.to_vec(),
+            })
+        });
+        assert_eq!(
+            plugin.inline_completion(&doc, at).unwrap().insert_text,
+            "work();"
+        );
+        plugin.cached.as_mut().unwrap().received -= EMPTY_COMPLETION_TTL;
+        assert_eq!(
+            plugin.inline_completion(&doc, at).unwrap().insert_text,
+            "work();"
+        );
+        assert_eq!(host.requests().len(), 2);
     }
 
     #[test]
@@ -1442,6 +1819,7 @@ mod tests {
     fn a_custom_server_falls_back_to_chat_completions() {
         let host = host(&["events", "net:localhost"]);
         host.set_setting("backend", "\"custom\"");
+        host.set_setting("customAuth", r#""no-key""#);
         host.set_setting("endpoint", "\"https://localhost:9999\"");
         host.set_setting("model", "\"gpt-4o-mini\"");
         host.on_fetch(|request| {
@@ -1628,39 +2006,90 @@ mod tests {
     }
 
     #[test]
-    fn binding_requires_the_current_https_destination() {
-        let host = host(&["events", "net:localhost", "secrets"]);
-        host.set_setting("backend", "\"custom\"");
-        host.set_setting("endpoint", "\"https://localhost:9999/gateway/v1\"");
-        host.set_secret("custom-api-key", "fixture-key");
-        let mut plugin = AiCompletion::default();
-        let ctx = host.invocation();
-        assert!(plugin.run_command("bind-key", &ctx, None).is_err());
-        assert!(
-            plugin
-                .run_command("bind-key", &ctx, Some("https://localhost:9999/old"))
-                .is_err()
+    fn custom_requests_use_only_the_current_endpoints_key() {
+        let host = host(&["net:localhost", "secrets", "storage"]);
+        host.set_setting("backend", r#""custom""#);
+        let a = "https://localhost:9999/gateway-a";
+        let b = "https://localhost:9999/gateway-b";
+        let select = |url: &str| {
+            host.set_setting("endpoint", &serde_json::json!(url).to_string());
+            Config::load()
+        };
+        host.set_setting("customKeyDestination", &serde_json::json!(a).to_string());
+        host::storage::set("custom-key-base-url-v2", a).unwrap();
+        host.set_secret("custom-api-key", "legacy-fixture");
+        host.set_secret("api-key", "openai-fixture");
+        host.on_fetch(|req| {
+            let (status, body): (u16, &[u8]) = if req.url.ends_with("/v1/models") {
+                (200, br#"{"data":[{"id":"relay"}]}"#)
+            } else if req.url.ends_with("/v1/chat/completions") {
+                (200, br#"{"choices":[{"message":{"content":"example"}}]}"#)
+            } else {
+                (404, b"{}")
+            };
+            Ok(HttpResponse {
+                status,
+                headers: vec![],
+                body: body.to_vec(),
+            })
+        });
+        let blocked = |cfg: &Config| {
+            let mut plugin = AiCompletion::default();
+            let before = host.requests().len();
+            assert!(plugin.available_models(cfg).is_err());
+            assert!(plugin.send(cfg, &backend::test_prompt(), false).is_err());
+            assert_eq!(host.requests().len(), before);
+        };
+        let uses = |cfg: &Config, base: &str, key: &str| {
+            let mut plugin = AiCompletion::default();
+            let before = host.requests().len();
+            assert_eq!(plugin.available_models(cfg).unwrap(), ["relay"]);
+            assert!(matches!(
+                plugin.send(cfg, &backend::test_prompt(), false),
+                Ok(CompletionResponse::Text(Some(_)))
+            ));
+            let requests = host.requests();
+            assert_eq!(requests.len(), before + 3);
+            for (req, route) in
+                requests[before..]
+                    .iter()
+                    .zip(["models", "completions", "chat/completions"])
+            {
+                assert_eq!(req.url, format!("{base}/v1/{route}"));
+                assert!(
+                    req.headers
+                        .contains(&("Authorization".into(), format!("Bearer {key}")))
+                );
+            }
+        };
+        let cfg = select(a);
+        blocked(&cfg);
+        let slot_a = backend::CustomKeyEndpoint::for_config(&cfg).unwrap().slot();
+        host.set_secret(&slot_a, "fixture-a");
+        uses(&cfg, a, "fixture-a");
+        let cfg = select(b);
+        blocked(&cfg);
+        let slot_b = backend::CustomKeyEndpoint::for_config(&cfg).unwrap().slot();
+        host.set_secret(&slot_b, "fixture-b");
+        uses(&cfg, b, "fixture-b");
+        uses(
+            &select("HTTPS://LOCALHOST:9999/gateway-a/v1/chat/completions/"),
+            a,
+            "fixture-a",
         );
-        assert!(backend::auth(&Config::load()).is_err());
-        plugin
-            .run_command("bind-key", &ctx, Some("https://localhost:9999/gateway"))
-            .unwrap();
-        assert!(backend::auth(&Config::load()).unwrap().is_some());
-        for changed in [
-            "https://localhost:9998/gateway",
-            "https://localhost:9999/another",
-            "http://localhost:9999/gateway",
-        ] {
-            host.set_setting("endpoint", &serde_json::json!(changed).to_string());
-            assert!(backend::auth(&Config::load()).is_err());
-            assert!(
-                plugin
-                    .run_command("bind-key", &ctx, Some("https://localhost:9999/gateway"))
-                    .is_err()
-            );
-            assert!(plugin.available_models(&Config::load()).is_err());
-        }
-        assert!(host.requests().is_empty());
+        blocked(&select("https://localhost:9998/gateway-a"));
+        host.declare_secret(&slot_a);
+        host::secret_delete(&slot_a).unwrap();
+        blocked(&select(a));
+        uses(&select(b), b, "fixture-b");
+        // A stored key is unavailable after the user revokes Secrets permission.
+        let before = host.requests().len();
+        let host = host.with_capabilities(&["net:localhost", "storage"]);
+        let cfg = Config::load();
+        let mut plugin = AiCompletion::default();
+        assert!(plugin.available_models(&cfg).is_err());
+        assert!(plugin.send(&cfg, &backend::test_prompt(), false).is_err());
+        assert_eq!(host.requests().len(), before);
     }
 
     #[test]
@@ -1669,9 +2098,11 @@ mod tests {
         host.set_setting("backend", "\"custom\"");
         host.set_setting("api", "\"chat\"");
         host.set_setting("endpoint", "\"https://localhost:9999/v1\"");
-        host.set_setting("customKeyDestination", "\"https://localhost:9999\"");
         host.set_setting("model", "\"relay-model\"");
-        host.set_secret("custom-api-key", "fixture-key");
+        let slot = backend::CustomKeyEndpoint::for_config(&Config::load())
+            .unwrap()
+            .slot();
+        host.set_secret(&slot, "fixture-key");
         host.on_fetch(|request| {
             assert_eq!(request.url, "https://localhost:9999/v1/chat/completions");
             assert!(
@@ -1836,6 +2267,38 @@ mod tests {
     }
 
     #[test]
+    fn editor_status_matches_both_window_and_request_and_handles_legacy_hosts() {
+        let host = host(&["events", "net:localhost"]);
+        host.set_locale("en-US");
+        let mut plugin = AiCompletion::default();
+        host.set_setting(
+            inline_diagnostic::REQUEST_SETTING,
+            r#"{"window":"a","request":7}"#,
+        );
+        plugin.inline_completion(&doc("let x = y"), Position::new(0, 5));
+        let status = |plugin: &mut AiCompletion, window: &str, request: u64| {
+            let arg = serde_json::json!({"inlineCompletion": {
+                "window": window, "request": request, "trigger": "enter", "phase": "empty", "waitMs": 500
+            }}).to_string();
+            plugin
+                .run_command("status", &host.invocation(), Some(&arg))
+                .unwrap()
+                .unwrap()
+        };
+        let matched = status(&mut plugin, "a", 7);
+        assert!(matched.contains("Editor: Enter"));
+        assert!(matched.contains("wait: 500 ms"));
+        assert!(matched.contains("Skipped by trigger"));
+        assert!(!matched.contains("No matching CodeRelay"));
+        assert!(status(&mut plugin, "b", 7).contains("No matching CodeRelay"));
+        assert!(status(&mut plugin, "a", 8).contains("No matching CodeRelay"));
+        host.set_setting(inline_diagnostic::REQUEST_SETTING, "null");
+        plugin.inline_completion(&doc("let x = y"), Position::new(0, 5));
+        assert!(status(&mut plugin, "a", 7).contains("No matching CodeRelay"));
+        assert!(!status(&mut plugin, "", 7).contains("Editor: Enter"));
+    }
+
+    #[test]
     fn completion_diagnostics_are_independent_of_connection_tests() {
         let host = host(&["events", "net:localhost"]);
         let mut plugin = AiCompletion::default();
@@ -1857,8 +2320,12 @@ mod tests {
             .unwrap();
         let status = host.status_items();
         let tooltip = status[STATUS_ID].tooltip.as_deref().unwrap();
+        assert!(!status[STATUS_ID].text.contains("timed out"));
+        assert!(plugin.last_error.is_none());
         assert!(tooltip.contains("Last test: Connected"));
         assert!(tooltip.contains("Last inline completion: Timed out"));
+        assert!(tooltip.contains("Last inline request:"));
+        assert_eq!(host.requests().len(), 2);
         host.set_locale("zh-CN");
         let status = plugin
             .run_command("status", &host.invocation(), None)
@@ -1868,12 +2335,57 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_recovery_waits_for_rate_limit_then_stops_after_empty_success() {
+        let host = host(&["events", "net:localhost"]);
+        let mut plugin = AiCompletion::default();
+        let tick = |plugin: &mut AiCompletion| {
+            plugin.handle_events(&[Event::Scheduled], &host.invocation())
+        };
+        tick(&mut plugin);
+        assert!(host.requests().is_empty());
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 429,
+                headers: vec![("Retry-After".into(), "120".into())],
+                body: vec![],
+            })
+        });
+        plugin.inline_completion(&doc("let x = "), Position::new(0, 8));
+        tick(&mut plugin);
+        assert_eq!(host.requests().len(), 1);
+        assert!(host.status_items()[STATUS_ID].text.contains("rate limited"));
+        plugin.rate_limit_until.as_mut().unwrap().1 = Instant::now();
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"choices":[{"text":""}]}"#.to_vec(),
+            })
+        });
+        tick(&mut plugin);
+        tick(&mut plugin);
+        assert_eq!(host.requests().len(), 2);
+        assert!(!host.status_items()[STATUS_ID].text.contains("rate limited"));
+        assert!(plugin.last_error_kind.is_none());
+        assert!(host.notifications_with_actions().is_empty());
+    }
+
+    #[test]
     fn completion_diagnostics_distinguish_skipped_empty_and_suggestion() {
         let host = host(&["events", "net:localhost"]);
+        host.set_setting("skipGlobs", r#"[".env.*"]"#);
         let mut plugin = AiCompletion::default();
         plugin.refresh_status();
         let tooltip = || host.status_items()[STATUS_ID].tooltip.clone().unwrap();
         assert!(tooltip().contains("Waiting for the editor"));
+        let mut env = doc("");
+        env.path = "/project/.env.development".into();
+        assert!(
+            plugin
+                .inline_completion(&env, Position::new(0, 0))
+                .is_none()
+        );
+        assert!(tooltip().contains("File excluded by .env.*"));
         assert!(
             plugin
                 .inline_completion(&doc("let x = y"), Position::new(0, 5))
@@ -1895,6 +2407,15 @@ mod tests {
                 .is_none()
         );
         assert!(tooltip().contains("Model returned no usable suggestion"));
+        assert!(tooltip().contains("Last inline request:"));
+        assert!(
+            plugin
+                .inline_completion(&doc("let x = "), Position::new(0, 8))
+                .is_none()
+        );
+        assert!(tooltip().contains("No suggestion (cached)"));
+        assert!(!tooltip().contains("Last inline request:"));
+        assert_eq!(host.requests().len(), 1);
         assert!(
             host.status_items()[STATUS_ID]
                 .text
@@ -1914,6 +2435,14 @@ mod tests {
                 .is_some()
         );
         assert!(tooltip().contains("Suggestion returned"));
+        assert!(
+            plugin
+                .inline_completion(&doc("let y = "), Position::new(0, 8))
+                .is_some()
+        );
+        assert!(tooltip().contains("Suggestion from cache"));
+        assert!(!tooltip().contains("Last inline request:"));
+        assert_eq!(host.requests().len(), 2);
 
         host.on_fetch(|_| Err(Error::Cancelled));
         assert!(
@@ -1926,6 +2455,13 @@ mod tests {
         assert!(host.status_items()[STATUS_ID].text.ends_with("cancelled"));
         plugin.inline_completion(&doc("let n = "), Position::new(0, 8));
         assert!(host.status_items()[STATUS_ID].text.ends_with("cancelled"));
+        assert!(
+            plugin
+                .inline_completion(&env, Position::new(0, 0))
+                .is_none()
+        );
+        assert!(tooltip().contains("File excluded by .env.*"));
+        assert!(!tooltip().contains("Last inline request:"));
         assert!(host.tasks().iter().all(|task| task.ended));
         assert!(host.notifications_with_actions().is_empty());
     }

@@ -2,6 +2,7 @@
 //! plugin storage so the status bar can toggle it without a settings round-trip.
 
 use openidea_plugin::host::{self, storage};
+use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -133,6 +134,7 @@ pub struct Config {
     pub enabled: bool,
     pub backend: Backend,
     pub endpoint: String,
+    pub custom_no_key: bool,
     pub model: String,
     pub api: Api,
     pub trigger: Trigger,
@@ -142,6 +144,9 @@ pub struct Config {
     pub timeout_ms: u32,
     pub prefix_chars: usize,
     pub suffix_chars: usize,
+    pub related_tabs: bool,
+    pub related_files: u32,
+    pub related_chars: u32,
     pub languages: Vec<String>,
     pub skip_globs: Vec<String>,
 }
@@ -180,6 +185,8 @@ pub const DEFAULT_SKIP_GLOBS: &[&str] = &[
 
 const DEFAULT_MAX_TOKENS: u32 = 192;
 const DEFAULT_MAX_LINES: u32 = 8;
+const DEFAULT_RELATED_FILES: u32 = 2;
+const DEFAULT_RELATED_CHARS: u32 = 2_000;
 
 impl Default for Config {
     fn default() -> Self {
@@ -188,6 +195,7 @@ impl Default for Config {
             enabled: true,
             backend,
             endpoint: backend.default_endpoint().to_owned(),
+            custom_no_key: false,
             model: backend.default_model().to_owned(),
             api: Api::Auto,
             trigger: Trigger::Smart,
@@ -197,6 +205,9 @@ impl Default for Config {
             timeout_ms: 4_000,
             prefix_chars: 3_000,
             suffix_chars: 1_000,
+            related_tabs: true,
+            related_files: DEFAULT_RELATED_FILES,
+            related_chars: DEFAULT_RELATED_CHARS,
             languages: Vec::new(),
             skip_globs: DEFAULT_SKIP_GLOBS.iter().map(|s| (*s).to_owned()).collect(),
         }
@@ -212,7 +223,7 @@ impl Config {
         let endpoint = if endpoint.trim().is_empty() {
             backend.default_endpoint().to_owned()
         } else {
-            endpoint.trim().trim_end_matches('/').to_owned()
+            endpoint.trim().to_owned()
         };
 
         let manual = string_setting("model", "");
@@ -226,7 +237,7 @@ impl Config {
         let model = selected
             .filter(|(saved_backend, saved_endpoint, saved_manual, _)| {
                 saved_backend == backend.label()
-                    && saved_endpoint == base_url(&endpoint)
+                    && *saved_endpoint == endpoint_identity(backend, &endpoint)
                     && saved_manual == manual
             })
             .map(|(_, _, _, model)| model)
@@ -242,6 +253,7 @@ impl Config {
             enabled,
             backend,
             endpoint,
+            custom_no_key: string_setting("customAuth", "api-key") == "no-key",
             model,
             api: Api::parse(&string_setting("api", "auto")),
             trigger: Trigger::parse(&string_setting("trigger", "smart")),
@@ -251,6 +263,9 @@ impl Config {
             timeout_ms: int_setting("timeoutMs", 4_000, 500, 60_000),
             prefix_chars: int_setting("prefixChars", 3_000, 100, 20_000) as usize,
             suffix_chars: int_setting("suffixChars", 1_000, 0, 20_000) as usize,
+            related_tabs: host::setting_bool("relatedTabs").unwrap_or(true),
+            related_files: int_setting("relatedFiles", DEFAULT_RELATED_FILES, 0, 8),
+            related_chars: int_setting("relatedChars", DEFAULT_RELATED_CHARS, 0, 16_000),
             languages: string_list_setting("languages"),
             skip_globs: skip_globs_setting(),
         }
@@ -260,7 +275,7 @@ impl Config {
         let manual = string_setting("model", "");
         let selection = (
             self.backend.label(),
-            base_url(&self.endpoint),
+            self.endpoint_identity(),
             manual.trim(),
             model,
         );
@@ -272,6 +287,10 @@ impl Config {
         let mut next = self.clone();
         next.enabled = enabled;
         Ok(next)
+    }
+
+    pub fn endpoint_identity(&self) -> String {
+        endpoint_identity(self.backend, &self.endpoint)
     }
 
     pub fn host(&self) -> String {
@@ -316,6 +335,50 @@ pub fn host_of(endpoint: &str) -> String {
         .to_owned()
 }
 
+fn endpoint_identity(backend: Backend, endpoint: &str) -> String {
+    if backend == Backend::Custom {
+        custom_base_url(endpoint).unwrap_or_else(|| endpoint.to_owned())
+    } else {
+        base_url(endpoint).to_owned()
+    }
+}
+
+/// Parse a custom Base URL without letting the URL parser silently repair
+/// malformed authorities or normalize ambiguous gateway paths.
+pub fn custom_base_url(endpoint: &str) -> Option<String> {
+    let endpoint = endpoint.trim();
+    let (scheme, rest) = endpoint.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || endpoint.contains(['?', '#', '\\', '%'])
+        || endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() || authority.contains('@') || authority.ends_with(':') {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    if path.starts_with('/')
+        || path.contains("//")
+        || path.split('/').any(|piece| matches!(piece, "." | ".."))
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+    {
+        return None;
+    }
+    let url = Url::parse(endpoint).ok()?;
+    url.host()?;
+    Some(format!(
+        "{}{}",
+        &url[..url::Position::BeforePath],
+        base_url(url.path()),
+    ))
+}
+
 /// The endpoint without a trailing `/v1`, `/v1/completions` or
 /// `/v1/chat/completions`, so a user can paste any of them.
 pub fn base_url(endpoint: &str) -> &str {
@@ -329,11 +392,10 @@ pub fn base_url(endpoint: &str) -> &str {
 }
 
 /// Whether a file should never be sent to a model.
-pub fn should_skip(path: &str, globs: &[String]) -> bool {
+pub fn skip_rule<'a>(path: &str, globs: &'a [String]) -> Option<&'a str> {
     let path = path.replace('\\', "/");
     let name = path.rsplit('/').next().unwrap_or(&path);
-    globs.iter().any(|pattern| {
-        let pattern = pattern.trim();
+    globs.iter().map(|pattern| pattern.trim()).find(|&pattern| {
         if pattern.is_empty() {
             return false;
         }
@@ -377,6 +439,10 @@ fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn should_skip(path: &str, globs: &[String]) -> bool {
+        skip_rule(path, globs).is_some()
+    }
+
     #[test]
     fn defaults_follow_the_backend() {
         assert_eq!(Backend::Ollama.default_endpoint(), "http://localhost:11434");
@@ -413,6 +479,27 @@ mod tests {
     }
 
     #[test]
+    fn related_tab_settings_default_and_clamp() {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        for cfg in [Config::default(), Config::load()] {
+            assert!(cfg.related_tabs);
+            assert_eq!((cfg.related_files, cfg.related_chars), (2, 2_000));
+        }
+        host.set_setting("relatedTabs", "false");
+        for (files, chars, expected) in [
+            (3, 512, (3, 512)),
+            (-1, -1, (0, 0)),
+            (99, 100_000, (8, 16_000)),
+        ] {
+            host.set_setting("relatedFiles", &files.to_string());
+            host.set_setting("relatedChars", &chars.to_string());
+            let cfg = Config::load();
+            assert!(!cfg.related_tabs);
+            assert_eq!((cfg.related_files, cfg.related_chars), expected);
+        }
+    }
+
+    #[test]
     fn host_is_extracted_from_a_url() {
         assert_eq!(host_of("http://localhost:11434"), "localhost:11434");
         assert_eq!(host_of("https://api.openai.com/v1"), "api.openai.com");
@@ -429,6 +516,46 @@ mod tests {
             "http://localhost:11434"
         );
         assert_eq!(base_url("https://host/api/v1"), "https://host/api");
+    }
+
+    #[test]
+    fn custom_base_urls_keep_gateway_paths_and_ports_distinct() {
+        let canonical = "https://relay.test/Gateway";
+        for equivalent in [
+            canonical,
+            "HTTPS://RELAY.TEST:443/Gateway/",
+            "https://relay.test/Gateway/v1",
+            "https://relay.test/Gateway/v1/chat/completions/",
+            "https://relay.test/Gateway/v1/completions",
+        ] {
+            assert_eq!(custom_base_url(equivalent).as_deref(), Some(canonical));
+        }
+        for distinct in [
+            "https://relay.test/gateway",
+            "https://relay.test/Gateway/b",
+            "https://relay.test:444/Gateway",
+        ] {
+            assert_eq!(custom_base_url(distinct).as_deref(), Some(distinct));
+        }
+        assert_eq!(
+            custom_base_url("https://[::1]:443/v1").as_deref(),
+            Some("https://[::1]")
+        );
+        for invalid in [
+            "https:///relay.test",
+            "https://@relay.test",
+            "https://user@relay.test",
+            "https://relay.test:invalid",
+            "https://relay.test/gateway?",
+            "https://relay.test/gateway#",
+            "https://relay.test/a/../b",
+            "https://relay.test/a/%2e%2e/b",
+            "https://relay.test/a//b",
+            "https://relay.test/gateway name",
+            "ftp://relay.test",
+        ] {
+            assert!(custom_base_url(invalid).is_none(), "accepted {invalid}");
+        }
     }
 
     #[test]

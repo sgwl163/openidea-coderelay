@@ -1,97 +1,130 @@
 {
   "properties": {
     "backend": {
-      "type": "string",
       "group": "Connection",
+      "type": "string",
       "title": "Backend",
       "description": "Ollama uses a local server. OpenAI uses api.openai.com. Custom talks to any OpenAI-compatible /v1/completions endpoint.",
       "enum": ["ollama", "openai", "custom"],
       "default": "ollama"
     },
     "endpoint": {
+      "group": "Model and endpoint",
       "type": "string",
-      "group": "Connection",
       "title": "Endpoint",
-      "description": "Enter the service URL once. Apply settings to authorize the host. Use the AI status menu to test the connection or confirm a new key destination.",
+      "description": "Apply the service URL to authorize its host. For custom endpoints with authentication, save a key for the HTTPS address in the CodeRelay sidebar Settings.",
       "default": ""
     },
-    "model": {
+    "customAuth": {
+      "group": "Model and endpoint",
       "type": "string",
-      "group": "Connection",
+      "title": "Custom authentication",
+      "description": "api-key requires a key for the current HTTPS Base URL. Choose no-key only if your custom service does not require authentication.",
+      "enum": ["api-key", "no-key"],
+      "default": "api-key"
+    },
+    "model": {
+      "group": "Model and endpoint",
+      "type": "string",
       "title": "Model",
       "description": "Choose a model from the AI status menu. The status bar shows the active model, and your choice is saved across restarts. To override it, enter a different model ID here and apply the settings.",
       "default": ""
     },
-    "trigger": {
-      "type": "string",
-      "group": "Advanced",
-      "title": "When to suggest",
-      "description": "smart suggests at line ends, next to whitespace, and at common delimiters. line-end limits suggestions to line ends. before-punctuation also allows trailing closing brackets and punctuation. always allows any caret position, including inside a word.",
-      "enum": ["smart", "line-end", "before-punctuation", "always"],
-      "default": "smart"
-    },
     "api": {
+      "group": "Model and endpoint",
       "type": "string",
-      "group": "Connection",
       "title": "API",
       "description": "auto uses /v1/completions for Ollama and instruct models, /v1/chat/completions for modern OpenAI models, and retries a custom server on chat when completions is missing.",
       "enum": ["auto", "completions", "chat"],
       "default": "auto"
     },
-    "fim": {
-      "type": "string",
+    "trigger": {
       "group": "Advanced",
+      "type": "string",
+      "title": "When to suggest",
+      "description": "smart suggests at line ends, next to whitespace, and at common delimiters. line-end limits suggestions to line ends. before-punctuation also allows trailing closing brackets and punctuation. always allows any caret position, including inside a word.",
+      "enum": ["smart", "line-end", "before-punctuation", "always"],
+      "default": "smart"
+    },
+    "fim": {
+      "group": "Advanced",
+      "type": "string",
       "title": "Fill-in-the-middle format",
       "description": "auto keeps the server-side suffix field, which works with Ollama and OpenAI-compatible APIs. none does the same explicitly. qwen and codellama embed the model's FIM tokens in the prompt; use them only with a server that passes prompts through raw.",
       "enum": ["auto", "none", "qwen", "codellama"],
       "default": "auto"
     },
     "maxTokens": {
-      "type": "integer",
       "group": "Advanced",
+      "type": "integer",
       "title": "Max tokens",
       "description": "Upper bound for one suggestion.",
       "default": 192
     },
     "maxLines": {
-      "type": "integer",
       "group": "Advanced",
+      "type": "integer",
       "title": "Max lines",
       "description": "Truncate longer suggestions to this many lines. 0 disables the limit.",
       "default": 8
     },
     "timeoutMs": {
-      "type": "integer",
       "group": "Advanced",
+      "type": "integer",
       "title": "Timeout (ms)",
       "description": "How long to wait for the model. Inline suggestions should stay short.",
       "default": 4000
     },
     "prefixChars": {
-      "type": "integer",
       "group": "Advanced",
+      "type": "integer",
       "title": "Prefix context (chars)",
       "description": "How much text before the caret is sent.",
       "default": 3000
     },
     "suffixChars": {
-      "type": "integer",
       "group": "Advanced",
+      "type": "integer",
       "title": "Suffix context (chars)",
       "description": "How much text after the caret is sent. 0 disables the suffix.",
       "default": 1000
     },
-    "languages": {
-      "type": "array",
+    "relatedTabs": {
       "group": "Advanced",
+      "type": "boolean",
+      "title": "Related tab context",
+      "description": "Allow excerpts from other open tabs to be sent to the configured model for inline completion.",
+      "default": true
+    },
+    "relatedFiles": {
+      "group": "Advanced",
+      "type": "integer",
+      "title": "Related file limit",
+      "description": "Maximum number of other open files per suggestion (0–8). Set to 0 to use only the current file.",
+      "minimum": 0,
+      "maximum": 8,
+      "default": 2
+    },
+    "relatedChars": {
+      "group": "Advanced",
+      "type": "integer",
+      "title": "Related character limit",
+      "description": "Total characters across all related excerpts per suggestion (0–16000). Set to 0 to use only the current file.",
+      "minimum": 0,
+      "maximum": 16000,
+      "default": 2000
+    },
+    "languages": {
+      "group": "Advanced",
+      "type": "array",
       "title": "Only these languages",
       "description": "Editor language ids (rust, go, typescript, …). Empty means every language.",
       "items": { "type": "string" },
       "default": []
     },
     "skipGlobs": {
-      "type": "array",
       "group": "Advanced",
+      "type": "array",
       "title": "Skip these files",
       "description": "Globs matched against the file name, or against the full path when the pattern contains a slash. Secrets and generated files are skipped by default.",
       "items": { "type": "string" },

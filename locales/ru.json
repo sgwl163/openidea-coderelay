@@ -4,7 +4,6 @@
   "OpenIDEA CodeRelay: Switch Model": "OpenIDEA CodeRelay: сменить модель",
   "OpenIDEA CodeRelay: Show Status": "OpenIDEA CodeRelay: показать состояние",
   "OpenIDEA CodeRelay: Setup Help": "OpenIDEA CodeRelay: помощь с настройкой",
-
   "OpenIDEA CodeRelay": "OpenIDEA CodeRelay",
   "CodeRelay": "CodeRelay",
   "Preview": "Предпросмотр",
@@ -12,10 +11,12 @@
   "Fix this problem with CodeRelay": "Исправить эту проблему с помощью CodeRelay",
   "Fix this code with CodeRelay": "Исправить этот код с помощью CodeRelay",
   "General": "Основные",
+  "Connection": "Подключение",
+  "Model and endpoint": "Модель и адрес сервера",
+  "Advanced": "Дополнительно",
   "Test connection": "Проверить подключение",
   "Switch model": "Сменить модель",
   "Setup help": "Помощь с настройкой",
-
   "Backend": "Бэкенд",
   "Endpoint": "Адрес сервера",
   "Model": "Модель",
@@ -28,9 +29,14 @@
   "Timeout (ms)": "Таймаут (мс)",
   "Prefix context (chars)": "Контекст до курсора (символы)",
   "Suffix context (chars)": "Контекст после курсора (символы)",
+  "Related tab context": "Контекст из других вкладок",
+  "Allow excerpts from other open tabs to be sent to the configured model for inline completion.": "Разрешить отправку фрагментов из других открытых вкладок выбранной модели для автодополнения.",
+  "Related file limit": "Лимит связанных файлов",
+  "Maximum number of other open files per suggestion (0–8). Set to 0 to use only the current file.": "Максимальное число других открытых файлов для одной подсказки (0–8). При 0 используется только текущий файл.",
+  "Related character limit": "Лимит символов из других вкладок",
+  "Total characters across all related excerpts per suggestion (0–16000). Set to 0 to use only the current file.": "Общий лимит символов во всех фрагментах из других вкладок для одной подсказки (0–16000). При 0 используется только текущий файл.",
   "Only these languages": "Только эти языки",
   "Skip these files": "Пропускать эти файлы",
-
   "Ollama uses a local server. OpenAI uses api.openai.com. Custom talks to any OpenAI-compatible /v1/completions endpoint.": "Ollama — локальный сервер. OpenAI — api.openai.com. Custom — любой OpenAI-совместимый endpoint /v1/completions.",
   "Base URL. A trailing /v1 (or a full /v1/completions URL) is removed automatically. Leave empty for the backend default: http://localhost:11434 for Ollama, https://api.openai.com for OpenAI. A custom host is approved when you apply this value.": "Базовый URL. Завершающий /v1 (или полный /v1/completions) убирается автоматически. Пустое значение — по умолчанию: http://localhost:11434 для Ollama, https://api.openai.com для OpenAI. Хост подтверждается при применении значения.",
   "Leave empty for the backend default (qwen2.5-coder:1.5b for Ollama, gpt-3.5-turbo-instruct for OpenAI). For Ollama, see `ollama list`.": "Пустое значение — по умолчанию (qwen2.5-coder:1.5b для Ollama, gpt-3.5-turbo-instruct для OpenAI). Для Ollama см. `ollama list`.",
@@ -44,9 +50,15 @@
   "How much text after the caret is sent. 0 disables the suffix.": "Сколько текста после курсора отправлять. 0 отключает суффикс.",
   "Editor language ids (rust, go, typescript, …). Empty means every language.": "Идентификаторы языков редактора (rust, go, typescript, …). Пусто — все языки.",
   "Globs matched against the file name, or against the full path when the pattern contains a slash. Secrets and generated files are skipped by default.": "Глобы для имени файла или для полного пути, если в шаблоне есть слэш. Секреты и сгенерированные файлы пропускаются по умолчанию.",
-
   "OpenAI API key": "Ключ OpenAI API",
   "Used only with the OpenAI backend at api.openai.com.": "Используется только с бэкендом OpenAI на api.openai.com.",
   "Custom endpoint API key": "Ключ API своего endpoint",
-  "Sent only to the endpoint configured in Settings.": "Отправляется только на endpoint, указанный в настройках."
+  "Sent only to the endpoint configured in Settings.": "Отправляется только на endpoint, указанный в настройках.",
+  "Apply the service URL to authorize its host. For custom endpoints with authentication, save a key for the HTTPS address in the CodeRelay sidebar Settings.": "Примените URL, чтобы разрешить доступ к хосту. Если серверу нужна аутентификация, сохраните ключ для адреса HTTPS в настройках боковой панели CodeRelay.",
+  "Custom authentication": "Аутентификация своего сервера",
+  "api-key requires a key for the current HTTPS Base URL. Choose no-key only if your custom service does not require authentication.": "Для api-key нужен ключ текущего базового URL HTTPS. Выберите no-key только для сервера без аутентификации.",
+  "Legacy shared custom API key (unused)": "Старый общий ключ API (не используется)",
+  "No longer sent. Delete this entry and re-enter keys for each HTTPS endpoint in the CodeRelay sidebar.": "Ключ больше не отправляется. Удалите его и заново сохраните ключи для адресов HTTPS в боковой панели CodeRelay.",
+  "Custom endpoint API keys": "Ключи API для своих серверов",
+  "Managed per HTTPS Base URL in the CodeRelay sidebar. Entry IDs are hashes of those URLs.": "Управление ключами по базовым URL HTTPS в боковой панели CodeRelay. Идентификаторы записей — хеши URL."
 }

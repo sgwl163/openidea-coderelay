@@ -4,6 +4,7 @@
 
 use openidea_plugin::host;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::config::{Api, Backend, Config, Fim};
 use crate::errors::Failure;
@@ -54,9 +55,28 @@ pub fn request_kind(
         }
         RequestKind::Chat => {
             let system = "You are an inline code completion engine. Output only the missing code to insert at <CURSOR>, including a complete multiline block when appropriate. If a comment describes code to write, implement it on the following line. If the cursor is already on a blank line, begin the code there. Preserve indentation and internal blank lines. Do not repeat text on either side of <CURSOR>. Do not use markdown fences or explanations. If nothing is needed, return an empty string.";
+            let blank_line_hint = if prompt
+                .document_prefix
+                .rsplit('\n')
+                .next()
+                .is_some_and(|line| line.trim().is_empty())
+                && prompt
+                    .document_suffix
+                    .split('\n')
+                    .next()
+                    .is_some_and(|line| line.trim().is_empty())
+            {
+                "The caret is on a fresh line. Continue the surrounding code pattern with the next likely statement or sibling entry, even without a comment. Match adjacent entries and leave existing closing delimiters in place.\n"
+            } else {
+                ""
+            };
             let user = format!(
-                "File: {}\nLanguage: {}\n\n<code>\n{}<CURSOR>{}\n</code>",
-                prompt.path, prompt.language, prompt.document_prefix, prompt.document_suffix
+                "{}File: {}\nLanguage: {}\n\n{blank_line_hint}<code>\n{}<CURSOR>{}\n</code>",
+                prompt.related_context(),
+                prompt.path,
+                prompt.language,
+                prompt.document_prefix,
+                prompt.document_suffix
             );
             json!({"messages": [
                 {"role": "system", "content": system},
@@ -84,13 +104,6 @@ pub fn instruction_request(
 }
 
 fn build_request(cfg: &Config, kind: RequestKind, mut body: Value) -> Result<Request, Failure> {
-    if cfg.endpoint.trim().is_empty() {
-        return Err(Failure::invalid(crate::tr(
-            "No endpoint is configured. Open Settings › Plugins › OpenIDEA CodeRelay and set one.",
-            "尚未配置服务地址。请打开「设置 → 插件 → OpenIDEA CodeRelay」填写地址。",
-        )));
-    }
-    let base = crate::config::base_url(&cfg.endpoint);
     let path = match kind {
         RequestKind::Completions => "/v1/completions",
         RequestKind::Chat => "/v1/chat/completions",
@@ -99,77 +112,98 @@ fn build_request(cfg: &Config, kind: RequestKind, mut body: Value) -> Result<Req
     body["max_tokens"] = json!(cfg.max_tokens);
     body["temperature"] = json!(0);
     body["stream"] = json!(false);
+    let (url, auth) = request_target(cfg, path)?;
     Ok(Request {
-        url: format!("{base}{path}"),
-        body: body.to_string(),
-        auth: auth(cfg)?,
+        url,
+        // The host scans raw UTF-8 request bodies before the server parses
+        // JSON. Escape one brace to keep document and model text literal.
+        body: body.to_string().replace("{{secret:", "{\\u007bsecret:"),
+        auth,
         kind,
     })
 }
 
-pub fn custom_key_endpoint(cfg: &Config) -> Result<&str, Failure> {
+pub struct CustomKeyEndpoint(String);
+
+impl CustomKeyEndpoint {
+    pub fn for_config(cfg: &Config) -> Option<Self> {
+        if cfg.backend != Backend::Custom || cfg.custom_no_key {
+            return None;
+        }
+        crate::config::custom_base_url(&cfg.endpoint).and_then(Self::from_base)
+    }
+
+    fn from_base(base: String) -> Option<Self> {
+        base.starts_with("https://").then_some(Self(base))
+    }
+
+    pub fn base(&self) -> &str {
+        &self.0
+    }
+
+    pub fn slot(&self) -> String {
+        format!(
+            "custom-endpoint-keys/{:x}",
+            Sha256::digest(self.0.as_bytes())
+        )
+    }
+}
+
+type AuthHeader = Option<(&'static str, String)>;
+
+// Both the URL and the credential are derived from the same validated base.
+pub fn request_target(cfg: &Config, path: &str) -> Result<(String, AuthHeader), Failure> {
+    if cfg.endpoint.trim().is_empty() {
+        return Err(Failure::invalid(crate::tr(
+            "No endpoint is configured. Open Settings › Plugins › OpenIDEA CodeRelay and set one.",
+            "尚未配置服务地址。请打开「设置 → 插件 → OpenIDEA CodeRelay」填写地址。",
+        )));
+    }
+    if cfg.backend == Backend::Custom {
+        let base = crate::config::custom_base_url(&cfg.endpoint).ok_or_else(|| {
+            Failure::invalid(crate::tr(
+                "Enter a valid custom Base URL without credentials, a query, or a fragment.",
+                "请输入有效的自定义 Base URL，不要包含凭据、查询参数或片段。",
+            ))
+        })?;
+        if cfg.custom_no_key {
+            return Ok((format!("{base}{path}"), None));
+        }
+        let endpoint = CustomKeyEndpoint::from_base(base).ok_or_else(|| {
+            Failure::invalid(crate::tr(
+                "A custom API key requires HTTPS. Use No key only for a service that does not require authentication.",
+                "自定义 API 密钥要求 HTTPS。仅当服务无需鉴权时才可选择无密钥模式。",
+            ))
+        })?;
+        let slot = endpoint.slot();
+        if !host::secret_is_set(&slot) {
+            let base = endpoint.base();
+            return Err(Failure::invalid(tr_format!(
+                "No API key is available for {base}. Grant Secrets permission and save a key for this address in the CodeRelay sidebar → Settings.",
+                "{base} 没有可用的 API 密钥。请授予密钥权限，再到 CodeRelay 侧栏 → 设置为该地址保存密钥。"
+            )));
+        }
+        return Ok((
+            format!("{}{path}", endpoint.base()),
+            Some(("Authorization", format!("Bearer {{{{secret:{slot}}}}}"))),
+        ));
+    }
     let base = crate::config::base_url(&cfg.endpoint);
-    let valid = base.strip_prefix("https://").is_some_and(|rest| {
-        let authority = rest.split('/').next().unwrap_or_default();
-        !authority.is_empty()
-            && !authority.contains('@')
-            && !rest.contains(['?', '#', '\\', '%'])
-            && !rest.split('/').any(|segment| matches!(segment, "." | ".."))
-            && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
-    });
-    if valid {
-        Ok(base)
-    } else {
-        Err(Failure::invalid(crate::tr(
-            "Use a valid HTTPS Base URL to send a custom API key.",
-            "请填写有效的 HTTPS 服务地址，再确认自定义 API 密钥。",
-        )))
-    }
+    let header =
+        (cfg.backend == Backend::OpenAi && is_openai(base) && host::secret_is_set("api-key"))
+            .then(|| ("Authorization", "Bearer {{secret:api-key}}".into()));
+    Ok((format!("{base}{path}"), header))
 }
 
-pub const KEY_DESTINATION: &str = "custom-key-base-url-v2";
-
-pub fn key_destination_approved(endpoint: &str) -> bool {
-    match host::storage::get(KEY_DESTINATION) {
-        Ok(Some(approved)) => approved == endpoint,
-        Ok(None) => host::setting_string("customKeyDestination").is_some_and(|legacy| {
-            crate::config::base_url(legacy.trim()) == endpoint
-                && host::storage::set(KEY_DESTINATION, endpoint).is_ok()
-        }),
-        Err(_) => false,
-    }
-}
-
-pub fn auth(cfg: &Config) -> Result<Option<(&'static str, String)>, Failure> {
-    let has = |name: &str| host::secret_is_set(name);
-    let header = match cfg.backend {
-        Backend::OpenAi if is_openai(&cfg.endpoint) && has("api-key") => {
-            Some(("Authorization", "Bearer {{secret:api-key}}".into()))
-        }
-        Backend::Custom if has("custom-api-key") => {
-            let endpoint = custom_key_endpoint(cfg)?;
-            if !key_destination_approved(endpoint) {
-                return Err(Failure::invalid(tr_format!(
-                    "Confirm the API key destination {endpoint} in the AI status menu before sending requests.",
-                    "尚未确认 API 密钥的发送地址。请在 AI 状态栏菜单中核对并授权 {endpoint}。"
-                )));
-            }
-            Some(("Authorization", "Bearer {{secret:custom-api-key}}".into()))
-        }
-        _ => None,
-    };
-    Ok(header)
-}
-
-/// Whether `endpoint` is OpenAI's API host itself, so the OpenAI key may go to
-/// it: `https`, exactly `api.openai.com` (or `:443`), and no `user@` before
-/// the host (`https://api.openai.com@localhost` is localhost).
+/// Only the official HTTPS origin can receive the fixed OpenAI key.
 pub fn is_openai(endpoint: &str) -> bool {
-    let Some(rest) = endpoint.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    matches!(authority, "api.openai.com" | "api.openai.com:443")
+    crate::config::custom_base_url(endpoint)
+        .and_then(|base| url::Url::parse(&base).ok())
+        .is_some_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("api.openai.com")
+                && url.port().is_none()
+        })
 }
 
 /// The suggestion in a response, from `choices[0].text` or
@@ -267,6 +301,7 @@ pub fn complete_response_text(body: &str, kind: RequestKind) -> Result<String, F
 /// A request used by the “Test connection” command: a tiny function body.
 pub fn test_prompt() -> Prompt<'static> {
     Prompt {
+        related_snippets: Vec::new(),
         document_prefix: "fn add(a: i32, b: i32) -> i32 {\n    ",
         document_suffix: "\n}\n",
         path: "a.rs",
@@ -319,6 +354,7 @@ mod tests {
         let mut c = cfg();
         c.backend = Backend::Custom;
         c.endpoint = "https://llm.example.com".into();
+        c.custom_no_key = true;
         c.model = "gpt-4o-mini".into();
         c.api = Api::Chat;
         let req = request(&c, &test_prompt()).unwrap();
@@ -329,6 +365,67 @@ mod tests {
         let user = body["messages"][1]["content"].as_str().unwrap();
         assert!(user.contains("<CURSOR>"));
         assert!(user.contains("\n}\n"));
+    }
+
+    #[test]
+    fn related_snippets_precede_the_active_file_in_each_request_format() {
+        use crate::prompt::RelatedSnippet;
+
+        let _host = MockHost::install();
+        let config = cfg();
+        let mut prompt = test_prompt();
+        prompt.document_prefix = "let x = ";
+        prompt.document_suffix = ";\n";
+        for with_context in [false, true] {
+            let context = if with_context {
+                prompt.related_snippets = vec![
+                    RelatedSnippet {
+                        path: "b.rs".into(),
+                        text: "fn 日本() {}".into(),
+                    },
+                    RelatedSnippet {
+                        path: "c.rs".into(),
+                        text: "// second\n// line".into(),
+                    },
+                ];
+                "Related file: b.rs\nfn 日本() {}\n\nRelated file: c.rs\n// second\n// line\n\n"
+            } else {
+                ""
+            };
+            let request = request_kind(&config, &prompt, RequestKind::Chat).unwrap();
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            assert_eq!(
+                body["messages"][1]["content"],
+                format!(
+                    "{context}File: a.rs\nLanguage: rust\n\n<code>\nlet x = <CURSOR>;\n\n</code>"
+                )
+            );
+
+            let file = if with_context { "File: a.rs\n" } else { "" };
+            for (fim, opening, ending, suffix) in [
+                (Fim::None, "", "", ";\n"),
+                (
+                    Fim::Qwen,
+                    "<|fim_prefix|>",
+                    "<|fim_suffix|>;\n<|fim_middle|>",
+                    "",
+                ),
+                (Fim::CodeLlama, "<PRE>", "<SUF>;\n<MID>", ""),
+            ] {
+                prompt.fim = fim;
+                let request = request_kind(&config, &prompt, RequestKind::Completions).unwrap();
+                let body: Value = serde_json::from_str(&request.body).unwrap();
+                assert_eq!(
+                    body["prompt"],
+                    format!("{opening}{context}{file}let x = {ending}")
+                );
+                assert_eq!(body["suffix"], suffix);
+                assert_eq!(
+                    (prompt.document_prefix, prompt.document_suffix),
+                    ("let x = ", ";\n")
+                );
+            }
+        }
     }
 
     #[test]
@@ -362,28 +459,73 @@ mod tests {
     }
 
     #[test]
-    fn custom_endpoint_uses_its_own_secret() {
-        let host = MockHost::install().with_capabilities(&["secrets", "storage"]);
-        host.set_secret("api-key", "sk-openai");
-        host.set_secret("custom-api-key", "sk-custom");
+    fn custom_no_key_mode_never_attaches_a_credential() {
+        let host = MockHost::install().with_capabilities(&["secrets"]);
         let mut c = cfg();
         c.backend = Backend::Custom;
-        c.endpoint = "https://llm.example.com".into();
-        host.set_locale("zh-CN");
-        let Err(failure) = request(&c, &test_prompt()) else {
-            panic!("the API key destination must be confirmed before sending");
-        };
-        assert!(failure.hint(&c).contains("尚未确认 API 密钥的发送地址"));
-        assert!(failure.hint(&c).contains("https://llm.example.com"));
-        host.set_locale("en-US");
-        host.set_setting("customKeyDestination", "\"https://llm.example.com/v1\"");
-        let req = request(&c, &test_prompt()).unwrap();
-        assert_eq!(req.auth.unwrap().1, "Bearer {{secret:custom-api-key}}");
-        c.endpoint = "https://another.example.com".into();
+        c.endpoint = "https://relay.test/gateway".into();
+        host.set_secret(
+            &CustomKeyEndpoint::for_config(&c).unwrap().slot(),
+            "fixture",
+        );
+        c.endpoint = "http://relay.test/gateway".into();
         assert!(request(&c, &test_prompt()).is_err());
-        c.endpoint = "http://llm.example.com".into();
-        assert!(request(&c, &test_prompt()).is_err());
-        drop(host);
+        c.custom_no_key = true;
+        for scheme in ["http", "https"] {
+            c.endpoint = format!("{scheme}://relay.test/gateway/v1/");
+            let req = request(&c, &test_prompt()).unwrap();
+            assert_eq!(
+                req.url,
+                format!("{scheme}://relay.test/gateway/v1/completions")
+            );
+            assert!(req.auth.is_none());
+        }
+    }
+
+    #[test]
+    fn preserves_literal_json_in_both_routes() {
+        let _host = MockHost::install();
+        let mut c = cfg();
+        let literal = "{{{secret:example}} / {{secret:unfinished";
+        c.model = literal.into();
+        for kind in [RequestKind::Chat, RequestKind::Completions] {
+            let req = instruction_request(&c, literal, literal, kind).unwrap();
+            assert!(!req.body.contains("{{secret:"));
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body["model"], literal);
+            match kind {
+                RequestKind::Chat => {
+                    assert_eq!(body["messages"][0]["content"], literal);
+                    assert_eq!(body["messages"][1]["content"], literal);
+                }
+                RequestKind::Completions => assert_eq!(
+                    body["prompt"],
+                    [literal, literal].join(
+                        "
+
+"
+                    )
+                ),
+            }
+            let mut prompt = test_prompt();
+            prompt.document_prefix = literal;
+            prompt.document_suffix = literal;
+            let req = request_kind(&c, &prompt, kind).unwrap();
+            assert!(!req.body.contains("{{secret:"));
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            match kind {
+                RequestKind::Chat => assert!(
+                    body["messages"][1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{literal}<CURSOR>{literal}"))
+                ),
+                RequestKind::Completions => {
+                    assert_eq!(body["prompt"], literal);
+                    assert_eq!(body["suffix"], literal);
+                }
+            }
+        }
     }
 
     #[test]

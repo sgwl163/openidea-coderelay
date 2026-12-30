@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 
 # Requires the openidea-plugin tool:
 #   cargo install --locked --git https://github.com/l0ng-ai/openidea \
-#     --tag v0.1.55 ide-host --bin openidea-plugin
+#     --tag v0.1.63 ide-host --bin openidea-plugin
 #
 # The publisher must match the plugin id prefix (`localdev`).
 KEY="${1:-localdev.key}"

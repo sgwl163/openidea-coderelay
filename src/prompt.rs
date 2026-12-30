@@ -7,12 +7,19 @@ use openidea_plugin::Position;
 use openidea_plugin::providers::Document;
 use openidea_plugin::text;
 
-use crate::config::{Config, Fim, Trigger, should_skip};
+use crate::config::{Config, Fim, Trigger, skip_rule};
 
 /// Above this, a file is almost certainly generated or minified.
 const MAX_FILE_BYTES: usize = 1_500_000;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RelatedSnippet {
+    pub path: String,
+    pub text: String,
+}
+
 pub struct Prompt<'a> {
+    pub related_snippets: Vec<RelatedSnippet>,
     pub document_prefix: &'a str,
     pub document_suffix: &'a str,
     pub path: &'a str,
@@ -22,33 +29,53 @@ pub struct Prompt<'a> {
     pub fim: Fim,
 }
 
-pub(crate) fn eligible(doc: &Document, cfg: &Config) -> bool {
-    doc.text.len() <= MAX_FILE_BYTES
-        && (cfg.languages.is_empty()
-            || cfg
-                .languages
-                .iter()
-                .any(|language| language == "*" || language.eq_ignore_ascii_case(&doc.language)))
-        && !should_skip(&doc.path, &cfg.skip_globs)
+#[derive(Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    Size,
+    Language,
+    FileRule(String),
+    Position,
+    Trigger,
+    InsideWord,
 }
 
-pub fn build<'a>(doc: &'a Document, at: Position, cfg: &Config) -> Option<Prompt<'a>> {
-    if !eligible(doc, cfg) {
-        return None;
+fn file_check(doc: &Document, cfg: &Config) -> Result<(), SkipReason> {
+    if doc.text.len() > MAX_FILE_BYTES {
+        return Err(SkipReason::Size);
     }
+    if !cfg.languages.is_empty()
+        && !cfg
+            .languages
+            .iter()
+            .any(|lang| lang == "*" || lang.eq_ignore_ascii_case(&doc.language))
+    {
+        return Err(SkipReason::Language);
+    }
+    if let Some(pattern) = skip_rule(&doc.path, &cfg.skip_globs) {
+        return Err(SkipReason::FileRule(pattern.into()));
+    }
+    Ok(())
+}
 
-    let at = text::offset(&doc.text, at)?;
+pub(crate) fn eligible(doc: &Document, cfg: &Config) -> bool {
+    file_check(doc, cfg).is_ok()
+}
+
+pub fn build<'a>(doc: &'a Document, at: Position, cfg: &Config) -> Result<Prompt<'a>, SkipReason> {
+    file_check(doc, cfg)?;
+    let at = text::offset(&doc.text, at).ok_or(SkipReason::Position)?;
     let (before, after) = doc.text.split_at(at);
     let rest_of_line = after.split('\n').next().unwrap_or("");
 
     if !trigger_allows(before, rest_of_line, cfg.trigger) {
-        return None;
+        return Err(SkipReason::Trigger);
     }
     if cfg.trigger != Trigger::Always && in_the_middle_of_a_word(before, after) {
-        return None;
+        return Err(SkipReason::InsideWord);
     }
 
-    Some(Prompt {
+    Ok(Prompt {
+        related_snippets: Vec::new(),
         document_prefix: tail(before, cfg.prefix_chars),
         document_suffix: head(after, cfg.suffix_chars),
         path: &doc.path,
@@ -89,8 +116,29 @@ fn in_the_middle_of_a_word(before: &str, after: &str) -> bool {
 }
 
 impl<'a> Prompt<'a> {
+    pub(crate) fn related_context(&self) -> String {
+        let mut context = String::new();
+        for snippet in &self.related_snippets {
+            context.push_str("Related file: ");
+            context.push_str(&snippet.path);
+            context.push('\n');
+            context.push_str(&snippet.text);
+            context.push_str("\n\n");
+        }
+        context
+    }
+
     pub fn completion_fields(&self) -> (Cow<'a, str>, &'a str) {
-        let prefix = self.document_prefix;
+        let prefix = if self.related_snippets.is_empty() {
+            Cow::Borrowed(self.document_prefix)
+        } else {
+            let mut context = self.related_context();
+            context.push_str("File: ");
+            context.push_str(self.path);
+            context.push('\n');
+            context.push_str(self.document_prefix);
+            Cow::Owned(context)
+        };
         let suffix = self.document_suffix;
         match self.fim {
             Fim::Qwen => (
@@ -98,7 +146,7 @@ impl<'a> Prompt<'a> {
                 "",
             ),
             Fim::CodeLlama => (format!("<PRE>{prefix}<SUF>{suffix}<MID>").into(), ""),
-            Fim::None | Fim::Auto => (Cow::Borrowed(prefix), suffix),
+            Fim::None | Fim::Auto => (prefix, suffix),
         }
     }
 }
@@ -179,33 +227,33 @@ mod tests {
             assert_eq!(prompt.document_suffix, suffix);
         }
         for (line, column) in [("foo", 2), ("名_字", 1), ("a==b", 2)] {
-            assert!(build(&doc(line), Position::new(0, column), &config).is_none());
+            assert!(build(&doc(line), Position::new(0, column), &config).is_err());
         }
     }
 
     #[test]
     fn stops_mid_word_and_outside_the_trigger() {
         assert!(
-            build(&doc("let abc = d;"), Position::new(0, 5), &cfg()).is_none(),
+            build(&doc("let abc = d;"), Position::new(0, 5), &cfg()).is_err(),
             "mid-word"
         );
         assert!(
-            build(&doc("call(x)"), Position::new(0, 6), &cfg()).is_some(),
+            build(&doc("call(x)"), Position::new(0, 6), &cfg()).is_ok(),
             "before `)`"
         );
         assert!(
-            build(&doc("foo bar"), Position::new(0, 3), &cfg()).is_none(),
+            build(&doc("foo bar"), Position::new(0, 3), &cfg()).is_err(),
             "mid-line"
         );
         let mut line_end = cfg();
         line_end.trigger = Trigger::LineEnd;
-        assert!(build(&doc("call(x)"), Position::new(0, 6), &line_end).is_none());
-        assert!(build(&doc("call(x)\n"), Position::new(0, 7), &line_end).is_some());
+        assert!(build(&doc("call(x)"), Position::new(0, 6), &line_end).is_err());
+        assert!(build(&doc("call(x)\n"), Position::new(0, 7), &line_end).is_ok());
 
         let mut always = cfg();
         always.trigger = Trigger::Always;
         assert!(
-            build(&doc("let abc = d;"), Position::new(0, 5), &always).is_some(),
+            build(&doc("let abc = d;"), Position::new(0, 5), &always).is_ok(),
             "always may complete inside a word"
         );
     }
@@ -214,11 +262,11 @@ mod tests {
     fn never_sends_secret_or_generated_files() {
         let mut d = doc("let x = 1;\n");
         d.path = "/p/.env".into();
-        assert!(build(&d, Position::new(1, 0), &cfg()).is_none());
+        assert!(build(&d, Position::new(1, 0), &cfg()).is_err());
         d.path = "/p/node_modules/a.js".into();
-        assert!(build(&d, Position::new(1, 0), &cfg()).is_none());
+        assert!(build(&d, Position::new(1, 0), &cfg()).is_err());
         d.path = "/p/src/main.rs".into();
-        assert!(build(&d, Position::new(1, 0), &cfg()).is_some());
+        assert!(build(&d, Position::new(1, 0), &cfg()).is_ok());
     }
 
     #[test]
@@ -239,11 +287,11 @@ mod tests {
     fn the_language_filter_is_opt_in() {
         let mut c = cfg();
         c.languages = vec!["go".into()];
-        assert!(build(&doc("let x = \n"), Position::new(1, 0), &c).is_none());
+        assert!(build(&doc("let x = \n"), Position::new(1, 0), &c).is_err());
         c.languages = vec!["Rust".into()];
-        assert!(build(&doc("let x = \n"), Position::new(1, 0), &c).is_some());
+        assert!(build(&doc("let x = \n"), Position::new(1, 0), &c).is_ok());
         c.languages.clear();
-        assert!(build(&doc("let x = \n"), Position::new(1, 0), &c).is_some());
+        assert!(build(&doc("let x = \n"), Position::new(1, 0), &c).is_ok());
     }
 
     #[test]
